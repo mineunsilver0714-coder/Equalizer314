@@ -851,6 +851,7 @@ class  MainActivity : AppCompatActivity() {
                 RECEIVER_NOT_EXPORTED
             )
         } else {
+            @Suppress("UnspecifiedRegisterReceiverFlag")
             registerReceiver(
                 eqStoppedReceiver,
                 IntentFilter(EqService.ACTION_EQ_STOPPED)
