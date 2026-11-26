@@ -1,5 +1,5 @@
-# Unit tests on every push and pull request. Lint isn't run here yet: it reports errors that predate this
-# workflow, so it needs a lint baseline (gradlew updateLintBaseline) before it can gate anything.
+# Unit tests and lint on every push and pull request. Lint issues that predate this workflow are in
+# app/lint-baseline.xml, so only new ones fail the run.
 name: CI
 
 on:
@@ -26,7 +26,7 @@ env:
 
 jobs:
   test:
-    name: Unit tests
+    name: Unit tests and lint
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -45,10 +45,17 @@ jobs:
           chmod +x gradlew
           ./gradlew testDebugUnitTest --no-daemon
 
-      - name: Test report
+      - name: Lint
+        # runs even when the tests failed, so one push shows both
+        if: success() || failure()
+        run: ./gradlew lintDebug --no-daemon
+
+      - name: Reports
         if: failure()
         uses: actions/upload-artifact@v7
         with:
-          name: unit-test-report
-          path: app/build/reports/tests/testDebugUnitTest/
+          name: reports
+          path: |
+            app/build/reports/tests/testDebugUnitTest/
+            app/build/reports/lint-results-debug.html
           if-no-files-found: ignore

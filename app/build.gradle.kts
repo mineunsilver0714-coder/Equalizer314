@@ -79,6 +79,12 @@ android {
         includeInApk = false
         includeInBundle = false
     }
+
+    // Issues that predate CI's lint step live in the baseline, so lint fails only on new ones.
+    // Fixing a baselined issue is fine; refresh the file with `gradlew updateLintBaseline`.
+    lint {
+        baseline = file("lint-baseline.xml")
+    }
 }
 
 dependencies {
