@@ -11,7 +11,8 @@ android {
 
     defaultConfig {
         applicationId = "com.bearinmind.equalizer314"
-        minSdk = 24
+        // DynamicsProcessing, the EQ engine, is API 28+; below that the app can only crash (EqService's playback callback is API 26).
+        minSdk = 28
         targetSdk = 36
         versionCode = 28
         versionName = "0.0.23-beta"
