@@ -511,7 +511,7 @@ class GraphicEqController(
         container.addView(qRow)
 
         com.google.android.material.dialog.MaterialAlertDialogBuilder(activity)
-            .setTitle(activity.getString(R.string.band_label, slotLabel))
+            .setTitle(activity.getString(R.string.band_label, slotLabel.toString()))
             .setView(container)
             .setPositiveButton(activity.getString(R.string.ok)) { _, _ ->
                 val hz = hzInput.text.toString().replace(',', '.').toFloatOrNull()?.coerceIn(10f, 20000f) ?: band.frequency

@@ -656,7 +656,6 @@ class EqService : Service() {
         startWatchdog()
     }
 
-    /** startForeground that survives FGS refusal (Android 14+ boot path): stopSelf cleanly, rely on the app-open fallback. */
     /** Start the global DP from the persisted EQ/MBC/limiter state (AUTO_START and the Disable-EQ resume); true when it runs. */
     private fun startGlobalDpFromPrefs(): Boolean {
         val eq = loadPersistedParametricEq()
@@ -710,6 +709,7 @@ class EqService : Service() {
         return dynamicsManager.isActive
     }
 
+    /** startForeground that survives FGS refusal (Android 14+ boot path): stopSelf cleanly, rely on the app-open fallback. */
     private fun safeStartForeground(): Boolean {
         return try {
             startForeground(NOTIFICATION_ID, buildNotification())
