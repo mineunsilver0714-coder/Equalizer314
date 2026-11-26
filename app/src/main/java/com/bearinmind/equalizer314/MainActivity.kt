@@ -4322,7 +4322,7 @@ class  MainActivity : AppCompatActivity() {
         findViewById<TextView>(R.id.aboutVersionText).text = getString(R.string.version_value, BuildConfig.VERSION_NAME)
         findViewById<View>(R.id.aboutCard).setOnClickListener {
             try {
-                startActivity(Intent(Intent.ACTION_VIEW, android.net.Uri.parse("https://github.com/bearinmindcat/Equalizer314")))
+                startActivity(Intent(Intent.ACTION_VIEW, android.net.Uri.parse("https://github.com/mineunsilver0714-coder/Equalizer314")))
             } catch (_: android.content.ActivityNotFoundException) {}
         }
     }
