@@ -1,7 +1,6 @@
 package com.bearinmind.equalizer314.audio
 
 import android.media.audiofx.DynamicsProcessing
-import android.os.Build
 import android.util.Log
 import com.bearinmind.equalizer314.dsp.ParametricEqualizer
 import com.bearinmind.equalizer314.dsp.ParametricToDpConverter
@@ -144,10 +143,6 @@ class DynamicsProcessingManager {
 
     /** [rightEq] null puts [eq] on both channels; pass it to keep a rebuild per-channel. */
     fun start(eq: ParametricEqualizer, rightEq: ParametricEqualizer? = null) {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) {
-            Log.e(TAG, "DynamicsProcessing requires API 28+")
-            return
-        }
 
         stop() // Clean up any existing instance
 

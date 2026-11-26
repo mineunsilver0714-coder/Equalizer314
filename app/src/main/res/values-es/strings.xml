@@ -245,7 +245,6 @@
     <string name="eq_reset_to_defaults">EQ restablecido</string>
     <string name="name_by_source">%1$s de %2$s</string>
     <string name="import_measurement_blurb">Importa una medición y ajústala a un objetivo concreto</string>
-    <string name="requires_android_9">DynamicsProcessing requiere Android 9 o superior</string>
     <string name="mbc_reset_to_defaults">MBC restablecido</string>
     <string name="dp_start">Inicio de DynamicsProcessing</string>
     <string name="dp_stop">Parada de DynamicsProcessing</string>

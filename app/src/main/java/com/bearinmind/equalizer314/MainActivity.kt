@@ -776,11 +776,7 @@ class  MainActivity : AppCompatActivity() {
                 persistedPowerOn -> {
                     val svc = Intent(this, EqService::class.java)
                         .setAction(EqService.ACTION_AUTO_START)
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                        startForegroundService(svc)
-                    } else {
-                        startService(svc)
-                    }
+                    startForegroundService(svc)
                 }
                 else -> eqPrefs.savePowerState(false)
             }
@@ -4168,7 +4164,7 @@ class  MainActivity : AppCompatActivity() {
             val svc = Intent(this, EqService::class.java)
                 .setAction(EqService.ACTION_SESSION_POWER)
                 .putExtra(EqService.EXTRA_POWER_ON, on)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) startForegroundService(svc) else startService(svc)
+            startForegroundService(svc)
             updateDevicePresetStatus()
             return
         }
@@ -4176,10 +4172,6 @@ class  MainActivity : AppCompatActivity() {
     }
 
     private fun startProcessing() {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) {
-            Toast.makeText(this, getString(R.string.requires_android_9), Toast.LENGTH_LONG).show()
-            return
-        }
 
         // POST_NOTIFICATIONS only gates *displaying* the FGS notification — the service runs fine without it on API 33+.
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU

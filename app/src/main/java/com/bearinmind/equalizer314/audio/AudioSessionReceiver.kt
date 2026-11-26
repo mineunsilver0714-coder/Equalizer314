@@ -4,7 +4,6 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.media.audiofx.AudioEffect
-import android.os.Build
 import android.util.Log
 
 /**
@@ -49,11 +48,7 @@ class AudioSessionReceiver : BroadcastReceiver() {
         // startForegroundService if not already running; service promotes itself via startForeground
         // on first onStartCommand to meet the 5-second FGS deadline.
         try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                context.startForegroundService(serviceIntent)
-            } else {
-                context.startService(serviceIntent)
-            }
+            context.startForegroundService(serviceIntent)
         } catch (t: Throwable) {
             Log.w(TAG, "Could not forward session intent to EqService", t)
         }

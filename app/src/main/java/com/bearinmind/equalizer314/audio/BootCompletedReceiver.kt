@@ -3,7 +3,6 @@ package com.bearinmind.equalizer314.audio
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
-import android.os.Build
 import android.util.Log
 import com.bearinmind.equalizer314.state.EqPreferencesManager
 
@@ -24,11 +23,7 @@ class BootCompletedReceiver : BroadcastReceiver() {
         // also guards its own startForeground) so a throw can't crash the boot broadcast. When
         // blocked, DP comes up when the user next opens the app (MainActivity's auto-start fallback).
         try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                context.startForegroundService(svc)
-            } else {
-                context.startService(svc)
-            }
+            context.startForegroundService(svc)
         } catch (e: Exception) {
             Log.w(TAG, "Boot DP start blocked by OS: ${e.javaClass.simpleName}: ${e.message}")
         }

@@ -759,10 +759,6 @@ class EqStateManager(
     }
 
     fun startProcessing(doStartEq: () -> Unit, animatePower: (Boolean) -> Unit) {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) {
-            Toast.makeText(context, context.getString(R.string.requires_android_9), Toast.LENGTH_LONG).show()
-            return
-        }
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             if (context.checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS)

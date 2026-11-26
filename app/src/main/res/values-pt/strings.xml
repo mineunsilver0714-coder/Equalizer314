@@ -245,7 +245,6 @@
     <string name="eq_reset_to_defaults">EQ redefinido para o padrão</string>
     <string name="name_by_source">%1$s por %2$s</string>
     <string name="import_measurement_blurb">Importe uma medição e ajuste a um alvo específico</string>
-    <string name="requires_android_9">O DynamicsProcessing exige Android 9+</string>
     <string name="mbc_reset_to_defaults">MBC redefinido para o padrão</string>
     <string name="dp_start">Início do DynamicsProcessing</string>
     <string name="dp_stop">Parada do DynamicsProcessing</string>

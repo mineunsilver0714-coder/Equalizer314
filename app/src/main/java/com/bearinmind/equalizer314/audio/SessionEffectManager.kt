@@ -5,7 +5,6 @@ import android.media.AudioManager
 import android.media.audiofx.AudioEffect
 import android.media.audiofx.DynamicsProcessing
 import android.media.audiofx.EnvironmentalReverb
-import android.os.Build
 import android.util.Log
 import java.util.UUID
 import com.bearinmind.equalizer314.dsp.ParametricEqualizer
@@ -73,7 +72,6 @@ class SessionEffectManager(private val context: Context) {
     /** Bound preset of the first playing bound session; null outside Session mode or when none. */
     @Synchronized
     fun getCurrentDrivingPreset(): String? {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) return null
         if (eqPrefs.getAudioRoutingMode() != 1) return null
         return sessionInfo.values
             .firstOrNull { it.packageName in playingPackages && !it.presetName.isNullOrBlank() }
@@ -83,7 +81,6 @@ class SessionEffectManager(private val context: Context) {
     /** Rebuild every active session of [packageName] so a binding edit hits the live DP (reverbs untouched). */
     @Synchronized
     fun reapplyBindingFor(packageName: String) {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) return
         if (!eqPrefs.usesSessionProcessing()) return
         // Snapshot first — attach() will mutate sessionInfo.
         val affected = sessionInfo.values
@@ -135,7 +132,6 @@ class SessionEffectManager(private val context: Context) {
         packageName: String,
         source: AttachSource = AttachSource.BROADCAST,
     ) {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) return
         // BROADCAST needs a real session id; DETECTED may carry synthetic negative ids (UI-only).
         if (source == AttachSource.BROADCAST && sessionId <= 0) return
 
@@ -238,7 +234,6 @@ class SessionEffectManager(private val context: Context) {
         detected: Map<String, Set<Int>>,
         playingNow: Set<String> = emptySet(),
     ) {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) return
 
         playingPackages = playingNow
 
@@ -276,7 +271,6 @@ class SessionEffectManager(private val context: Context) {
     /** Session-mode power toggle: release per-session effects (tracking kept) or re-attach every tracked session. */
     @Synchronized
     fun setArmed(armed: Boolean) {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) return
         if (!armed) {
             for ((_, dp) in sessions) { try { dp.release() } catch (_: Throwable) {} }
             sessions.clear()
@@ -293,7 +287,6 @@ class SessionEffectManager(private val context: Context) {
     /** Re-evaluate per-session DP attachment on a routing-mode change. */
     @Synchronized
     fun onRoutingModeChanged() {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) return
         val isSessionBased = eqPrefs.usesSessionProcessing()
         if (!isSessionBased) {
             // Leaving Session-based: release per-session DPs, keep sessionInfo for the UI.
@@ -314,7 +307,6 @@ class SessionEffectManager(private val context: Context) {
     /** Re-apply persisted reverb params everywhere; handles the toggle's attach/detach transitions. */
     @Synchronized
     fun applyReverbParamsToAll() {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) return
         // Reverb follows the EQ's routing: per session in Session-based, session 0 in System-wide; power off keeps it off (issue #127).
         val reverbOn = eqPrefs.isAudioEffectEnabled(EFFECT_REVERB_NAME) && eqPrefs.getPowerState()
         if (!reverbOn) {
@@ -347,7 +339,6 @@ class SessionEffectManager(private val context: Context) {
     }
 
     private fun attachReverbLocked(sessionId: Int) {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) return
         // Allow session 0 (global output mix); only reject negative/synthetic ids.
         if (sessionId < 0) return
         if (sessionId in reverbs) return
@@ -470,7 +461,6 @@ class SessionEffectManager(private val context: Context) {
     /** Release every DETECTED-source effect (BROADCAST entries keep their own CLOSE lifecycle). */
     @Synchronized
     fun releaseDetected() {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) return
         val toDrop = sessionInfo.entries
             .filter { it.value.source == AttachSource.DETECTED }
             .map { it.key }

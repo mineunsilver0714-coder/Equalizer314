@@ -97,7 +97,7 @@ object TvRemoteHub {
                 context.applicationContext,
                 com.bearinmind.equalizer314.audio.EqService::class.java,
             ).setAction(com.bearinmind.equalizer314.audio.EqService.ACTION_TVMODE_REFRESH)
-            if (mode != MODE_OFF && android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
+            if (mode != MODE_OFF) {
                 context.applicationContext.startForegroundService(i)
             } else {
                 context.applicationContext.startService(i)

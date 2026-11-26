@@ -3,7 +3,6 @@ package com.bearinmind.equalizer314.audio
 import android.content.Context
 import android.media.AudioManager
 import android.media.audiofx.Visualizer
-import android.os.Build
 import android.util.Log
 import com.bearinmind.equalizer314.ui.EqGraphView
 
@@ -54,23 +53,21 @@ class VisualizerHelper {
         fallbackRateHz = audioManager?.getProperty(AudioManager.PROPERTY_OUTPUT_SAMPLE_RATE)?.toIntOrNull() ?: 48000
         isMusicPlaying = true  // assume playing on start
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            playbackCallback = object : AudioManager.AudioPlaybackCallback() {
-                override fun onPlaybackConfigChanged(configs: MutableList<android.media.AudioPlaybackConfiguration>?) {
-                    val wasPlaying = isMusicPlaying
-                    // Check if ANY playback config exists (regardless of volume level)
-                    isMusicPlaying = configs != null && configs.isNotEmpty()
-                    if (wasPlaying && !isMusicPlaying) {
-                        Log.d(TAG, "Playback stopped — fading spectrum")
-                    }
-                    if (!wasPlaying && isMusicPlaying) {
-                        renderer.resetOpacity()
-                        Log.d(TAG, "Playback started — showing spectrum")
-                    }
+        playbackCallback = object : AudioManager.AudioPlaybackCallback() {
+            override fun onPlaybackConfigChanged(configs: MutableList<android.media.AudioPlaybackConfiguration>?) {
+                val wasPlaying = isMusicPlaying
+                // Check if ANY playback config exists (regardless of volume level)
+                isMusicPlaying = configs != null && configs.isNotEmpty()
+                if (wasPlaying && !isMusicPlaying) {
+                    Log.d(TAG, "Playback stopped — fading spectrum")
+                }
+                if (!wasPlaying && isMusicPlaying) {
+                    renderer.resetOpacity()
+                    Log.d(TAG, "Playback started — showing spectrum")
                 }
             }
-            audioManager?.registerAudioPlaybackCallback(playbackCallback!!, null)
         }
+        audioManager?.registerAudioPlaybackCallback(playbackCallback!!, null)
 
         try {
             captureSessionId = requestedSession(context)
@@ -140,9 +137,7 @@ class VisualizerHelper {
 
     fun stop() {
         // Unregister playback callback
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            playbackCallback?.let { audioManager?.unregisterAudioPlaybackCallback(it) }
-        }
+        playbackCallback?.let { audioManager?.unregisterAudioPlaybackCallback(it) }
         playbackCallback = null
         audioManager = null
         graphViewRef = null

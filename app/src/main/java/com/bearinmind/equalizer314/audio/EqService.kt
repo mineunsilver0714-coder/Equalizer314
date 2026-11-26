@@ -123,11 +123,7 @@ class EqService : Service() {
 
         fun start(context: Context) {
             val intent = Intent(context, EqService::class.java)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                context.startForegroundService(intent)
-            } else {
-                context.startService(intent)
-            }
+            context.startForegroundService(intent)
         }
 
         fun stop(context: Context, silentToast: Boolean = false) {
@@ -135,11 +131,7 @@ class EqService : Service() {
             val intent = Intent(context, EqService::class.java)
                 .setAction(ACTION_STOP)
                 .putExtra(EXTRA_SILENT_TOAST, silentToast)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                context.startForegroundService(intent)
-            } else {
-                context.startService(intent)
-            }
+            context.startForegroundService(intent)
         }
     }
 
@@ -197,7 +189,6 @@ class EqService : Service() {
 
     /** Media-volume attenuation vs max for the active route, in dB (≤0). */
     private fun currentVolumeAttenuationDb(): Float {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) return 0f
         return try {
             val am = getSystemService(AudioManager::class.java)
             val dev = when {
@@ -1072,7 +1063,6 @@ class EqService : Service() {
     }
 
     fun startEq(eq: ParametricEqualizer): Boolean {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) return false
         if (EqPreferencesManager(this).usesSessionProcessing()) {
             EqPreferencesManager(this).savePowerState(true)
             sessionEffects?.setArmed(true)
@@ -1291,9 +1281,7 @@ class EqService : Service() {
         val waitingForDevice = disabledByDevice && prefs.getPowerState()
         if (!tvModeOn && !dynamicsManager.isActive && !waitingForDevice && prefs.getHideNotificationWhenOff()) {
             try {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N)
-                    stopForeground(STOP_FOREGROUND_REMOVE)
-                else @Suppress("DEPRECATION") stopForeground(true)
+                stopForeground(STOP_FOREGROUND_REMOVE)
             } catch (_: Exception) {}
             nm.cancel(NOTIFICATION_ID)
             return
@@ -1331,18 +1319,16 @@ class EqService : Service() {
     }
 
     private fun createNotificationChannel() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val channel = NotificationChannel(
-                CHANNEL_ID,
-                getString(R.string.notif_channel_name),
-                NotificationManager.IMPORTANCE_LOW
-            ).apply {
-                description = getString(R.string.notif_channel_desc)
-                setShowBadge(false)
-            }
-            val nm = getSystemService(NotificationManager::class.java)
-            nm.createNotificationChannel(channel)
+        val channel = NotificationChannel(
+            CHANNEL_ID,
+            getString(R.string.notif_channel_name),
+            NotificationManager.IMPORTANCE_LOW
+        ).apply {
+            description = getString(R.string.notif_channel_desc)
+            setShowBadge(false)
         }
+        val nm = getSystemService(NotificationManager::class.java)
+        nm.createNotificationChannel(channel)
     }
 
     private fun buildNotification(): Notification {

@@ -246,7 +246,6 @@
     <string name="eq_reset_to_defaults">EQ reset to defaults</string>
     <string name="name_by_source">%1$s by %2$s</string>
     <string name="import_measurement_blurb">Import a measurement and match to a specific target</string>
-    <string name="requires_android_9">DynamicsProcessing requires Android 9+</string>
     <string name="mbc_reset_to_defaults">MBC reset to defaults</string>
     <string name="dp_start">DynamicsProcessing Start</string>
     <string name="dp_stop">DynamicsProcessing Stop</string>

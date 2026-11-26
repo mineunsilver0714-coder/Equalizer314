@@ -6,7 +6,6 @@ import android.os.Build
 import android.service.quicksettings.Tile
 import android.service.quicksettings.TileService
 import android.util.Log
-import androidx.annotation.RequiresApi
 import com.bearinmind.equalizer314.R
 
 /**
@@ -19,7 +18,6 @@ import com.bearinmind.equalizer314.R
  * Updates optimistically on click for instant feedback; next [onStartListening] re-syncs against the
  * persisted power-state pref in case the service start failed silently (e.g. no saved bands, fresh install).
  */
-@RequiresApi(Build.VERSION_CODES.N)
 class Eq314TileService : TileService() {
 
     override fun onStartListening() {
@@ -40,11 +38,7 @@ class Eq314TileService : TileService() {
         val intent = Intent(this, EqService::class.java)
             .setAction(EqService.ACTION_START_FROM_TILE)
         try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                startForegroundService(intent)
-            } else {
-                startService(intent)
-            }
+            startForegroundService(intent)
             Log.d(TAG, "onClick — dispatched ${intent.action}")
         } catch (t: Throwable) {
             // FGS-from-tile is allowed on every API we target; if a future restriction fires, skip —

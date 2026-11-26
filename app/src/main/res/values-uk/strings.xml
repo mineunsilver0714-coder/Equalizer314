@@ -238,7 +238,6 @@
     <string name="eq_reset_to_defaults">Еквалайзер скинуто до значень за замовчуванням</string>
     <string name="name_by_source">%1$s від %2$s</string>
     <string name="import_measurement_blurb">Імпортуйте вимірювання та зіставте з конкретною цільовою кривою</string>
-    <string name="requires_android_9">DynamicsProcessing потребує Android 9+</string>
     <string name="mbc_reset_to_defaults">MBC скинуто до значень за замовчуванням</string>
     <string name="dp_start">Запуск DynamicsProcessing</string>
     <string name="dp_stop">Зупинка DynamicsProcessing</string>

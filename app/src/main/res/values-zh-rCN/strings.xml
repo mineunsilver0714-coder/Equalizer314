@@ -241,7 +241,6 @@
 <string name="eq_reset_to_defaults">EQ 已重置为默认值</string>
 <string name="name_by_source">%1$s（来自 %2$s）</string>
 <string name="import_measurement_blurb">导入测量并匹配到特定目标</string>
-<string name="requires_android_9">动态处理 需要 Android 9+</string>
 <string name="mbc_reset_to_defaults">MBC 已重置为默认值</string>
 <string name="dp_start">动态处理 开始</string>
 <string name="dp_stop">动态处理 停止</string>
