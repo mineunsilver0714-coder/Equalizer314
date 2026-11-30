@@ -106,6 +106,17 @@ class EqService : Service() {
             AudioAttributes.USAGE_ASSISTANCE_SONIFICATION,
             AudioAttributes.USAGE_ASSISTANT,
         )
+        /**
+         * System usages that never flatten the curve: UI clicks and sound effects. They last a few tens of ms, so a
+         * flattened mix only toggles the EQ audibly under the music — and SoundPool, which plays most of them,
+         * reports "started" but never "stopped" on Android 9, so each new click player read as a 10 s system sound
+         * (seen on an Oilsky M308: a Google Play services player stayed "started" for half a minute). The player
+         * type that would single SoundPool out is anonymised for apps without MODIFY_AUDIO_ROUTING, so the usage
+         * is what is filtered on.
+         */
+        private val NO_BYPASS_USAGES = setOf(
+            AudioAttributes.USAGE_ASSISTANCE_SONIFICATION,
+        )
         /** Calls keep the system-sound bypass however long they last. */
         private val CALL_USAGES = setOf(
             AudioAttributes.USAGE_VOICE_COMMUNICATION,
@@ -272,7 +283,7 @@ class EqService : Service() {
     private val watchdogIntervalMs = 5_000L
     private val watchdogTick = object : Runnable {
         override fun run() {
-            try { verifyAndReclaimGlobalDp(); checkOutputRate() } finally {
+            try { verifyAndReclaimGlobalDp(); rebuildSuspectEngine(); checkOutputRate() } finally {
                 watchdogHandler.postDelayed(this, watchdogIntervalMs)
             }
         }
@@ -351,10 +362,22 @@ class EqService : Service() {
      */
     private fun checkOutputRate() {
         if (EqPreferencesManager(this).usesSessionProcessing()) return
+        if (!isPrimaryRoute()) {
+            // Bluetooth / USB: the reading is the primary mixer's, not this output's — no compensation there.
+            pendingOutputRate = 0f
+            if (dynamicsManager.freqScale != 1f &&
+                dynamicsManager.applyPlaybackRate(dynamicsManager.engineSampleRateHz)) applyPersistedMbcConfig()
+            return
+        }
         val am = getSystemService(AudioManager::class.java) ?: return
         if (!am.isMusicActive) { pendingOutputRate = 0f; return }
         val rate = am.getProperty(AudioManager.PROPERTY_OUTPUT_SAMPLE_RATE)?.toFloatOrNull()?.takeIf { it > 0f } ?: return
-        if (rate == dynamicsManager.playbackSampleRateHz) { pendingOutputRate = 0f; return }
+        if (rate == dynamicsManager.playbackSampleRateHz) {
+            pendingOutputRate = 0f
+            // Also covers an effect built mid-track, which starts out placed for the playing rate without a switch.
+            if (dynamicsManager.isActive) rememberPlaybackRate(rate)
+            return
+        }
         if (rate != pendingOutputRate) {
             pendingOutputRate = rate
             watchdogHandler.postDelayed(outputRateCheck, OUTPUT_RATE_CONFIRM_MS)
@@ -362,11 +385,39 @@ class EqService : Service() {
         }
         pendingOutputRate = 0f
         if (dynamicsManager.applyPlaybackRate(rate)) {
-            rateStatePrefs().edit().putFloat(KEY_LAST_PLAYBACK_RATE, rate).apply()
+            rememberPlaybackRate(rate)
             applyPersistedMbcConfig()
         }
     }
     private var pendingOutputRate = 0f
+
+    /** Stores the rate music plays at, the one a new effect is placed for while nothing plays (e.g. after a reboot). */
+    private fun rememberPlaybackRate(rate: Float) {
+        val prefs = rateStatePrefs()
+        if (prefs.getFloat(KEY_LAST_PLAYBACK_RATE, DEFAULT_PLAYBACK_RATE_HZ) != rate) {
+            prefs.edit().putFloat(KEY_LAST_PLAYBACK_RATE, rate).apply()
+        }
+    }
+
+    /** Wired or speaker: outputs of the primary HAL, whose mixer rate PROPERTY_OUTPUT_SAMPLE_RATE reports. */
+    private fun isPrimaryRoute(): Boolean {
+        val key = lastDeviceKey
+            ?: routingMonitor?.pickActiveOutput()?.let { DeviceIdentity.keyOf(it) }
+            ?: return true
+        return key.startsWith("WIRED") || key.startsWith("SPEAKER")
+    }
+
+    /** An engine built while the mixer kept switching rate has an unknown bin map: rebuild it once things settle. */
+    private fun rebuildSuspectEngine() {
+        if (!dynamicsManager.engineRateSuspect || !dynamicsManager.isActive) return
+        val prefs = EqPreferencesManager(this)
+        if (prefs.usesSessionProcessing() || !prefs.getPowerState()) return
+        if (dynamicsManager.reattachActive()) {
+            applyPersistedMbcConfig()
+            syncSystemSoundBypassFromCurrent()
+            updateNotification()
+        }
+    }
     private val outputRateCheck = Runnable { checkOutputRate() }
     /** Device-local (not in BackupManager's list): the rate depends on this device's mixer. */
     private fun rateStatePrefs() = getSharedPreferences("dp_rate_state", MODE_PRIVATE)
@@ -421,7 +472,10 @@ class EqService : Service() {
         val bypassEnabled = EqPreferencesManager(this).getBypassSystemSounds()
         // A system sound playing past SYSTEM_SOUND_MAX_MS is stuck (HyperOS, issues #99/#130) and ignored; calls keep their bypass.
         val now = android.os.SystemClock.elapsedRealtime()
-        val systemSounds = configs.filter { it.audioAttributes.usage in BYPASS_USAGES }
+        val systemSounds = configs.filter {
+            val usage = it.audioAttributes.usage
+            usage in BYPASS_USAGES && usage !in NO_BYPASS_USAGES
+        }
         val keys = systemSounds.map { playerKey(it) }.toSet()
         systemSoundFirstSeenMs.keys.retainAll(keys)
         for (k in keys) systemSoundFirstSeenMs.getOrPut(k) { now }
@@ -617,6 +671,7 @@ class EqService : Service() {
         }
         // A new effect is placed for the playing rate, or — when idle — for the rate music last played at,
         // 44.1 kHz until a track has played: this build targets CD-rate sources (Spotify lossless, Nintendo Music).
+        DynamicsProcessingManager.rateCompensationAllowed = { isPrimaryRoute() }
         DynamicsProcessingManager.playbackRateHint = {
             if (audioManager?.isMusicActive == true) {
                 audioManager.getProperty(AudioManager.PROPERTY_OUTPUT_SAMPLE_RATE)?.toFloatOrNull()
