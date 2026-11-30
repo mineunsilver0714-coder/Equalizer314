@@ -31,21 +31,32 @@ class DynamicsProcessingManager {
         val effectiveFrameMs: Float get() = if (compatMode) COMPAT_FRAME_MS else frameDurationMs
         val effectiveInterleave: Boolean get() = !compatMode && interleaveEnabled
 
-        /** Writes MBC bands into any DP — disabled bands get neutral pass-through params (AOSP ignores inUse=false). */
+        /** Current mixer output rate in Hz (AudioManager.PROPERTY_OUTPUT_SAMPLE_RATE); set by EqService. */
+        @Volatile
+        var outputRateSupplier: (() -> Float?)? = null
+
+        /** Rate to pre-compensate a new effect for when nothing plays yet (last rate music played at); set by EqService. */
+        @Volatile
+        var playbackRateHint: (() -> Float?)? = null
+
+        /** Writes MBC bands into any DP — disabled bands get neutral pass-through params (AOSP ignores inUse=false).
+         *  [freqScale] = playback rate / engine rate (see ParametricToDpConverter): crossovers are written in the
+         *  engine's frequency space, and attack/release scaled because the engine counts its blocks at its own rate. */
         fun writeMbcBands(
             dp: DynamicsProcessing,
             bands: List<MbcBandParams>,
             crossovers: FloatArray,
             thresholdOffsetDb: Float,
+            freqScale: Float = 1f,
         ) {
             for (i in bands.indices) {
                 val b = bands[i]
-                val cutoff = if (i < crossovers.size) crossovers[i] else 20000f
+                val cutoff = if (i < crossovers.size) crossovers[i] / freqScale else 20000f
                 // Clamp to the slider ranges here too — a NaN threshold turns the whole output into silence.
                 val offset = thresholdOffsetDb.saneOr(0f, -60f, 0f)
                 val safeCutoff = cutoff.saneOr(20000f, 20f, 20000f)
-                val attack = b.attackMs.saneOr(1f, 0.01f, 500f)
-                val release = b.releaseMs.saneOr(100f, 1f, 5000f)
+                val attack = b.attackMs.saneOr(1f, 0.01f, 500f) * freqScale
+                val release = b.releaseMs.saneOr(100f, 1f, 5000f) * freqScale
                 val knee = b.kneeDb.saneOr(8f, 0.01f, 24f)
                 val mbcBand = if (b.enabled) DynamicsProcessing.MbcBand(
                     true, safeCutoff, attack, release, b.ratio.saneOr(2f, 1f, 50f),
@@ -108,6 +119,25 @@ class DynamicsProcessingManager {
     /** MBC bands allocated in the live DP; only a change here needs a rebuild. */
     @Volatile var liveMbcBandCount = 0
         private set
+
+    /** Mixer rate when the live effect was created: the engine fixed its bin map at this rate. 0 = unknown. */
+    @Volatile var engineSampleRateHz = 0f
+        private set
+    /** Mixer rate the effect is processing at now. 0 = unknown. */
+    @Volatile var playbackSampleRateHz = 0f
+        private set
+
+    /** playback / engine; 1 when either is unknown or they match. */
+    val freqScale: Float
+        get() {
+            val e = engineSampleRateHz
+            val p = playbackSampleRateHz
+            return if (e > 0f && p > 0f) p / e else 1f
+        }
+
+    private fun readOutputRate(): Float? =
+        try { outputRateSupplier?.invoke()?.takeIf { it > 0f } } catch (_: Throwable) { null }
+
     /** EQ off = flat curve at the same level, not a full bypass that jumps the volume. */
     @Volatile var curveBypassed = false
     // Volume compensation: dB shift (≤ 0) on MBC thresholds/gates so compression tracks the pre-volume signal.
@@ -203,6 +233,13 @@ class DynamicsProcessingManager {
             lastRightEq = if (rightEq !== eq) rightEq else null
             // Set BEFORE the band write below — it picks the conversion path from currentInterleave.
             currentInterleave = useInterleave
+            // The engine fixes its bin map at the mixer's rate now; later rate changes are compensated (applyPlaybackRate).
+            // Built while idle (e.g. at boot, mixer parked at 48 kHz), the bands start out placed for the rate music
+            // last played at, so the next track is right from its first sample.
+            val rateNow = readOutputRate() ?: 0f
+            val hint = try { playbackRateHint?.invoke()?.takeIf { it > 0f } } catch (_: Throwable) { null }
+            engineSampleRateHz = rateNow
+            playbackSampleRateHz = hint ?: rateNow
             dynamicsProcessing = DynamicsProcessing(Int.MAX_VALUE, 0, config).apply {
                 // Stage order: limiter → MBC → pre-EQ → enable (never process default bands).
 
@@ -245,7 +282,7 @@ class DynamicsProcessingManager {
                     "(requested ${effectiveFrameMs}ms) " +
                     "preEqBands=${actual?.preEqBandCount} (requested $bandCount) " +
                     "postEqBands=${actual?.postEqBandCount} (interleave=$useInterleave) " +
-                    "converter: fs=${ParametricToDpConverter.deviceSampleRateHz}Hz")
+                    "engine fs=${engineSampleRateHz}Hz (converter default ${ParametricToDpConverter.deviceSampleRateHz}Hz)")
             } catch (e: Exception) {
                 Log.w(TAG, "DP config readback failed: ${e.message}")
             }
@@ -259,9 +296,11 @@ class DynamicsProcessingManager {
     }
 
     /** Limiter from the live fields, clamped to the slider ranges — the last guard before the engine. */
+    /** Attack/release × [freqScale]: the engine times them in blocks counted at its creation rate. */
     private fun buildLimiter() = DynamicsProcessing.Limiter(
         limiterEnabled, limiterEnabled, 0,
-        limiterAttackMs.saneOr(1f, 0.01f, 100f), limiterReleaseMs.saneOr(60f, 1f, 500f), limiterRatio.saneOr(10f, 1f, 50f),
+        limiterAttackMs.saneOr(1f, 0.01f, 100f) * freqScale, limiterReleaseMs.saneOr(60f, 1f, 500f) * freqScale,
+        limiterRatio.saneOr(10f, 1f, 50f),
         limiterThresholdDb.saneOr(-2f, -30f, 0f), limiterPostGainDb.saneOr(0f, -12f, 12f),
     )
 
@@ -301,6 +340,25 @@ class DynamicsProcessingManager {
         try { if (!dp.hasControl()) return false } catch (_: Throwable) { return false }
         applyParametricResponse(dp, eq, lastRightEq ?: eq)
         updateLimiter()
+        return true
+    }
+
+    /**
+     * Places the bands for audio playing at [rate]: re-sends the curve and limiter in place with the new
+     * compensation (no rebuild, so no gap in processing). True when a rewrite happened — the caller then
+     * re-applies MBC, whose crossovers depend on the scale too.
+     */
+    fun applyPlaybackRate(rate: Float): Boolean {
+        if (!isActive || engineSampleRateHz <= 0f || rate <= 0f) return false
+        if (rate == playbackSampleRateHz) return false
+        val before = playbackSampleRateHz
+        playbackSampleRateHz = rate
+        if (!rewriteInPlace()) {
+            playbackSampleRateHz = before
+            return false
+        }
+        Log.i(TAG, "Output rate ${before.toInt()} → ${rate.toInt()} Hz (engine built at ${engineSampleRateHz.toInt()} Hz): " +
+            "bands re-placed, scale=$freqScale")
         return true
     }
 
@@ -381,6 +439,9 @@ class DynamicsProcessingManager {
         val autoGain = autoGainEnabled
         val bypassed = curveBypassed
         val useInterleave = currentInterleave
+        // Snapshot with the EQs: the write must use the rate compensation that was current when it was queued.
+        val engineFs = engineSampleRateHz.takeIf { it > 0f } ?: ParametricToDpConverter.deviceSampleRateHz
+        val scale = freqScale
         var self: Runnable? = null
         val job = Runnable {
             try {
@@ -391,7 +452,7 @@ class DynamicsProcessingManager {
                     return@Runnable
                 }
                 controlRetryCount = 0
-                writeConverted(dp, l, r, same, ov, freeze, hold, autoGain, bypassed, useInterleave)
+                writeConverted(dp, l, r, same, ov, freeze, hold, autoGain, bypassed, useInterleave, engineFs, scale)
                 lastWriteAtMs = android.os.SystemClock.uptimeMillis()
             } catch (e: Exception) {
                 Log.e(TAG, "DP band write failed", e)
@@ -426,6 +487,8 @@ class DynamicsProcessingManager {
         autoGain: Boolean,
         bypassed: Boolean,
         useInterleave: Boolean,
+        engineFs: Float,
+        scale: Float,
     ) {
         val cutoffs: FloatArray
         val leftGains: FloatArray
@@ -436,7 +499,7 @@ class DynamicsProcessingManager {
         val rightPostGains: FloatArray?
         if (useInterleave) {
             if (same) {
-                val li = ParametricToDpConverter.convertInterleaved(leftEq, ov, freeze)
+                val li = ParametricToDpConverter.convertInterleaved(leftEq, ov, freeze, engineFs, scale)
                 cutoffs = li.preCutoffs
                 leftGains = li.preGains
                 postCutoffs = li.postCutoffs
@@ -444,7 +507,7 @@ class DynamicsProcessingManager {
                 rightGains = leftGains.copyOf()
                 rightPostGains = leftPostGains.copyOf()
             } else {
-                val di = ParametricToDpConverter.convertInterleavedDual(leftEq, rightEq, ov, freeze)
+                val di = ParametricToDpConverter.convertInterleavedDual(leftEq, rightEq, ov, freeze, engineFs, scale)
                 cutoffs = di.preCutoffs
                 leftGains = di.leftPreGains
                 rightGains = di.rightPreGains
@@ -454,12 +517,12 @@ class DynamicsProcessingManager {
             }
         } else {
             if (same) {
-                val c = ParametricToDpConverter.convertFeatureAware(leftEq, ov, freeze)
+                val c = ParametricToDpConverter.convertFeatureAware(leftEq, ov, freeze, engineFs, scale)
                 cutoffs = c.cutoffs
                 leftGains = c.gains
                 rightGains = leftGains.copyOf()
             } else {
-                val d = ParametricToDpConverter.convertFeatureAwareDual(leftEq, rightEq, ov, freeze)
+                val d = ParametricToDpConverter.convertFeatureAwareDual(leftEq, rightEq, ov, freeze, engineFs, scale)
                 cutoffs = d.cutoffs
                 leftGains = d.leftGains
                 rightGains = d.rightGains
@@ -686,7 +749,7 @@ class DynamicsProcessingManager {
         if (!mbcEnabled) return
 
         try {
-            writeMbcBands(dp, bands, crossovers, mbcThresholdOffsetDb)
+            writeMbcBands(dp, bands, crossovers, mbcThresholdOffsetDb, freqScale)
 
             // Readback
             val readback = dp.getMbcBandByChannelIndex(0, 0)

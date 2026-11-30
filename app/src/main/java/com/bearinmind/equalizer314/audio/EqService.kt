@@ -113,6 +113,11 @@ class EqService : Service() {
         )
         /** Longer than any real system sound; a player past this is stuck (issues #99/#130). */
         private const val SYSTEM_SOUND_MAX_MS = 10_000L
+        /** Gap between the two reads that must agree before a new output rate is applied. */
+        private const val OUTPUT_RATE_CONFIRM_MS = 60L
+        private const val KEY_LAST_PLAYBACK_RATE = "last_playback_rate_hz"
+        /** Playback rate the bands are placed for before any track has played (CD rate). */
+        private const val DEFAULT_PLAYBACK_RATE_HZ = 44100f
         private val PIID_REGEX = Regex("""piid:(\d+)""")
         /** Music-like usages whose start re-sends the EQ settings (issue #109). */
         private val MEDIA_USAGES = setOf(
@@ -267,7 +272,7 @@ class EqService : Service() {
     private val watchdogIntervalMs = 5_000L
     private val watchdogTick = object : Runnable {
         override fun run() {
-            try { verifyAndReclaimGlobalDp() } finally {
+            try { verifyAndReclaimGlobalDp(); checkOutputRate() } finally {
                 watchdogHandler.postDelayed(this, watchdogIntervalMs)
             }
         }
@@ -313,6 +318,12 @@ class EqService : Service() {
             feedRoutedDeviceFromPlayback()
             // OEMs drop the session-0 effect on playback changes; breaks can land late — re-check thrice (issue #82).
             watchdogHandler.removeCallbacks(playbackSettleVerify)
+            // The mixer's rate switch lands right after a track starts or stops: re-check it soon, then again.
+            watchdogHandler.removeCallbacks(outputRateCheck)
+            watchdogHandler.post(outputRateCheck)
+            watchdogHandler.postDelayed(outputRateCheck, 150)
+            watchdogHandler.postDelayed(outputRateCheck, 600)
+            watchdogHandler.postDelayed(outputRateCheck, 1500)
             watchdogHandler.postDelayed(playbackSettleVerify, 300)
             watchdogHandler.postDelayed(playbackSettleVerify, 1200)
             watchdogHandler.postDelayed(playbackSettleVerify, 2500)
@@ -328,6 +339,37 @@ class EqService : Service() {
     }
 
     private val playbackSettleVerify = Runnable { verifyAndReclaimGlobalDp() }
+
+    /**
+     * Rate-change compensation: the effect keeps the bin map of the rate it was created at, so when the mixer
+     * switches rate (MediaTek Hi-Fi mode follows each track, 48 ↔ 44.1 kHz) the bands are re-placed in place.
+     *
+     * Only the rate music plays at matters — nothing is heard while the mixer idles — so the compensation stays on
+     * the last playing rate when playback stops (Hi-Fi mode parks the mixer at 48 kHz between tracks) and the next
+     * track at that rate is right from its first sample. A new rate is applied once two reads agree, so a read
+     * taken while the mixer is mid-switch is not acted on.
+     */
+    private fun checkOutputRate() {
+        if (EqPreferencesManager(this).usesSessionProcessing()) return
+        val am = getSystemService(AudioManager::class.java) ?: return
+        if (!am.isMusicActive) { pendingOutputRate = 0f; return }
+        val rate = am.getProperty(AudioManager.PROPERTY_OUTPUT_SAMPLE_RATE)?.toFloatOrNull()?.takeIf { it > 0f } ?: return
+        if (rate == dynamicsManager.playbackSampleRateHz) { pendingOutputRate = 0f; return }
+        if (rate != pendingOutputRate) {
+            pendingOutputRate = rate
+            watchdogHandler.postDelayed(outputRateCheck, OUTPUT_RATE_CONFIRM_MS)
+            return
+        }
+        pendingOutputRate = 0f
+        if (dynamicsManager.applyPlaybackRate(rate)) {
+            rateStatePrefs().edit().putFloat(KEY_LAST_PLAYBACK_RATE, rate).apply()
+            applyPersistedMbcConfig()
+        }
+    }
+    private var pendingOutputRate = 0f
+    private val outputRateCheck = Runnable { checkOutputRate() }
+    /** Device-local (not in BackupManager's list): the rate depends on this device's mixer. */
+    private fun rateStatePrefs() = getSharedPreferences("dp_rate_state", MODE_PRIVATE)
 
     private var mediaPlaying = false
     private val mediaStartRewrite = Runnable {
@@ -568,6 +610,20 @@ class EqService : Service() {
                 ?.toFloatOrNull()?.takeIf { it > 0f }
                 ?.let { com.bearinmind.equalizer314.dsp.ParametricToDpConverter.deviceSampleRateHz = it }
         } catch (_: Exception) {}
+        // Live mixer rate for the rate-change compensation (getProperty re-reads it on every call).
+        val audioManager = getSystemService(AudioManager::class.java)
+        DynamicsProcessingManager.outputRateSupplier = {
+            audioManager?.getProperty(AudioManager.PROPERTY_OUTPUT_SAMPLE_RATE)?.toFloatOrNull()
+        }
+        // A new effect is placed for the playing rate, or — when idle — for the rate music last played at,
+        // 44.1 kHz until a track has played: this build targets CD-rate sources (Spotify lossless, Nintendo Music).
+        DynamicsProcessingManager.playbackRateHint = {
+            if (audioManager?.isMusicActive == true) {
+                audioManager.getProperty(AudioManager.PROPERTY_OUTPUT_SAMPLE_RATE)?.toFloatOrNull()
+            } else {
+                rateStatePrefs().getFloat(KEY_LAST_PLAYBACK_RATE, DEFAULT_PLAYBACK_RATE_HZ)
+            }
+        }
         // Frame size + interleave (#26) — both baked in at DP creation.
         EqPreferencesManager(this).let { p ->
             p.sanitizeDspSettings()
