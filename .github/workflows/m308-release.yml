@@ -3,7 +3,7 @@ name: M308 build release
 # Publishes the APK committed in dist-m308/ (Equalizer314 with the M308 sample-rate fix) as its own GitHub
 # release, tag m308-ratefix-v<VERSION>. Separate from release.yml: that one builds with the upstream release key
 # and only reacts to Equalizer314-v* tags. The APK here is uploaded as is (debug-signed), so the release is
-# byte-identical to the committed file. Skips if the release already exists.
+# byte-identical to the committed file. If the release already exists, only its notes are updated.
 
 on:
   push:
@@ -53,7 +53,10 @@ jobs:
           APK: ${{ steps.ver.outputs.apk }}
         run: |
           if gh release view "$TAG" >/dev/null 2>&1; then
-            echo "Release $TAG already exists. Nothing to do."
+            # The APK of a published version never changes; only its notes may be corrected.
+            gh release edit "$TAG" --title "Equalizer314 ${VER}-beta + M308 샘플레이트 보정" \
+              --notes-file dist-m308/RELEASE_NOTES.md
+            echo "Release $TAG exists: notes updated, asset left as is."
             exit 0
           fi
           gh release create "$TAG" "$APK" \
