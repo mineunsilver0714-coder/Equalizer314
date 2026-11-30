@@ -11,6 +11,8 @@ local.properties
 /app/build
 /app/release
 *.apk
+# The M308 build is published from the committed file (see .github/workflows/m308-release.yml).
+!dist-m308/*.apk
 *.ap_
 *.aab
 CLAUDE.md
