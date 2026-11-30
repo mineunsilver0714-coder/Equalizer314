@@ -267,7 +267,7 @@ class EqService : Service() {
     private val watchdogIntervalMs = 5_000L
     private val watchdogTick = object : Runnable {
         override fun run() {
-            try { verifyAndReclaimGlobalDp() } finally {
+            try { verifyAndReclaimGlobalDp(); checkOutputRate() } finally {
                 watchdogHandler.postDelayed(this, watchdogIntervalMs)
             }
         }
@@ -313,6 +313,11 @@ class EqService : Service() {
             feedRoutedDeviceFromPlayback()
             // OEMs drop the session-0 effect on playback changes; breaks can land late — re-check thrice (issue #82).
             watchdogHandler.removeCallbacks(playbackSettleVerify)
+            // The mixer's rate switch lands right after a track starts or stops: re-check it soon, then again.
+            watchdogHandler.removeCallbacks(outputRateCheck)
+            watchdogHandler.postDelayed(outputRateCheck, 150)
+            watchdogHandler.postDelayed(outputRateCheck, 600)
+            watchdogHandler.postDelayed(outputRateCheck, 1500)
             watchdogHandler.postDelayed(playbackSettleVerify, 300)
             watchdogHandler.postDelayed(playbackSettleVerify, 1200)
             watchdogHandler.postDelayed(playbackSettleVerify, 2500)
@@ -328,6 +333,18 @@ class EqService : Service() {
     }
 
     private val playbackSettleVerify = Runnable { verifyAndReclaimGlobalDp() }
+
+    /**
+     * Rate-change compensation: the effect keeps the bin map of the rate it was created at, so when the mixer
+     * switches rate (MediaTek Hi-Fi mode follows each track, 48 ↔ 44.1 kHz) the bands are re-placed in place.
+     */
+    private fun checkOutputRate() {
+        if (EqPreferencesManager(this).usesSessionProcessing()) return
+        if (dynamicsManager.onOutputRateChanged()) {
+            applyPersistedMbcConfig()
+        }
+    }
+    private val outputRateCheck = Runnable { checkOutputRate() }
 
     private var mediaPlaying = false
     private val mediaStartRewrite = Runnable {
@@ -568,6 +585,11 @@ class EqService : Service() {
                 ?.toFloatOrNull()?.takeIf { it > 0f }
                 ?.let { com.bearinmind.equalizer314.dsp.ParametricToDpConverter.deviceSampleRateHz = it }
         } catch (_: Exception) {}
+        // Live mixer rate for the rate-change compensation (getProperty re-reads it on every call).
+        val audioManager = getSystemService(AudioManager::class.java)
+        DynamicsProcessingManager.outputRateSupplier = {
+            audioManager?.getProperty(AudioManager.PROPERTY_OUTPUT_SAMPLE_RATE)?.toFloatOrNull()
+        }
         // Frame size + interleave (#26) — both baked in at DP creation.
         EqPreferencesManager(this).let { p ->
             p.sanitizeDspSettings()

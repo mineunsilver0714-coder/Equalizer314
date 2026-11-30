@@ -38,6 +38,19 @@ object ParametricToDpConverter {
     // (frame duration) and EqService (device sample rate) so gain sampling
     // can be bin-aware — see [bandSpaceDeconvolve].
     var deviceSampleRateHz: Float = 48000f
+
+    // ---- Output-rate compensation ---------------------------------------
+    // AOSP 9's DynamicsProcessing fixes its bin map (binStop = cutoff·N/fs) at
+    // creation and never redoes it: EFFECT_CMD_SET_CONFIG ends in
+    // DPFrequency::reset(), an empty function. When the mixer later runs at
+    // another rate (e.g. MediaTek Hi-Fi mode switching 48 → 44.1 kHz), every
+    // stair lands at f · playbackFs/engineFs — measured on an Oilsky M308: a
+    // 4 kHz notch built at 48 kHz cut 3675 Hz while 44.1 kHz played, and
+    // cut 4 kHz again once the effect was recreated during playback.
+    // The conversion therefore runs in the ENGINE's frequency space: a cutoff
+    // the engine reads as f is heard at f · freqScale, so the target curve is
+    // sampled there and band anchors are mapped back by 1/freqScale.
+    // freqScale = playbackFs / engineFs; 1 = no compensation (default).
     /** Optional shared EQ layer (the CSE "Both" curve) whose response is
      *  ADDED to every converted channel EQ: final channel response =
      *  channel curve + overlay curve. Set by EqStateManager while Channel
@@ -46,9 +59,10 @@ object ParametricToDpConverter {
     var overlayEq: ParametricEqualizer? = null
 
     // [ov] is passed explicitly (defaults to [overlayEq]) so a worker-thread conversion uses the overlay snapshotted with its EQ.
-    private fun respond(eq: ParametricEqualizer, ov: ParametricEqualizer?, f: Float): Float {
-        val base = eq.getFrequencyResponse(f)
-        return if (ov != null && ov !== eq) base + ov.getFrequencyResponse(f) else base
+    private fun respond(eq: ParametricEqualizer, ov: ParametricEqualizer?, f: Float, freqScale: Float = 1f): Float {
+        val heard = f * freqScale
+        val base = eq.getFrequencyResponse(heard)
+        return if (ov != null && ov !== eq) base + ov.getFrequencyResponse(heard) else base
     }
     var frameDurationMs: Float = 40f   // mirrors DynamicsProcessingManager.FRAME_DURATION_MS
 
@@ -76,12 +90,12 @@ object ParametricToDpConverter {
      * can't render the boundary). Two sub-20 Hz seeds give bins 0/1
      * independent stairs to shape the lowest octave.
      */
-    private fun responseGrid(eq: ParametricEqualizer, ov: ParametricEqualizer?): FloatArray {
+    private fun responseGrid(eq: ParametricEqualizer, ov: ParametricEqualizer?, freqScale: Float): FloatArray {
         val gMin = 10f
         val gMax = 20000f
         val logSpan = ln(gMax / gMin)
         return FloatArray(GRID_SIZE) {
-            respond(eq, ov, gMin * kotlin.math.exp(logSpan * it / (GRID_SIZE - 1)))
+            respond(eq, ov, gMin * kotlin.math.exp(logSpan * it / (GRID_SIZE - 1)), freqScale)
         }
     }
 
@@ -210,10 +224,11 @@ object ParametricToDpConverter {
         cutoffs: FloatArray,
         n: Int,
         fs: Float,
+        freqScale: Float = 1f,
     ): FloatArray {
         val half = n / 2 + 1
         val binHz = fs / n
-        val tDb = FloatArray(half) { respond(eq, ov, (it * binHz).coerceAtLeast(1f)) }
+        val tDb = FloatArray(half) { respond(eq, ov, (it * binHz).coerceAtLeast(1f), freqScale) }
         val starts = IntArray(cutoffs.size)
         val stops = IntArray(cutoffs.size)
         var prev = -1
@@ -236,7 +251,7 @@ object ParametricToDpConverter {
             } else {
                 // Collapsed into an already-covered bin — DP renders nothing
                 // for this band; keep the plain point sample (harmless).
-                x[i] = respond(eq, ov, cutoffs[i])
+                x[i] = respond(eq, ov, cutoffs[i], freqScale)
             }
         }
         return x
@@ -322,26 +337,31 @@ object ParametricToDpConverter {
         }
     @Volatile
     private var frozenCutoffs: FloatArray? = null
+    /** The freqScale [frozenCutoffs] was laid out for; a rate change mid-drag must not reuse them. */
+    @Volatile
+    private var frozenScale = 1f
 
     fun convertFeatureAware(
         eq: ParametricEqualizer,
         overlay: ParametricEqualizer? = overlayEq,
         freeze: Boolean = layoutFrozen,
+        engineFs: Float = deviceSampleRateHz,
+        freqScale: Float = 1f,
     ): ConvertedBands {
         val total = numBands
-        val fs = deviceSampleRateHz
+        val fs = engineFs
         val n = dpBlockSize(fs)
         val binHz = fs / n
 
-        val frozen = if (freeze) frozenCutoffs else null
+        val frozen = if (freeze && frozenScale == freqScale) frozenCutoffs else null
         val cutoffs = if (frozen != null && frozen.size == total) {
             frozen
         } else {
-            adaptiveCutoffs(listOf(responseGrid(eq, overlay)), collectAnchors(eq, overlay), total, binHz).also {
-                if (freeze && layoutFrozen) frozenCutoffs = it
+            adaptiveCutoffs(listOf(responseGrid(eq, overlay, freqScale)), collectAnchors(eq, overlay, freqScale), total, binHz).also {
+                if (freeze && layoutFrozen) { frozenCutoffs = it; frozenScale = freqScale }
             }
         }
-        return ConvertedBands(cutoffs, bandSpaceDeconvolve(eq, overlay, cutoffs, n, fs))
+        return ConvertedBands(cutoffs, bandSpaceDeconvolve(eq, overlay, cutoffs, n, fs, freqScale))
     }
 
     data class DualBands(
@@ -355,42 +375,47 @@ object ParametricToDpConverter {
         rightEq: ParametricEqualizer,
         overlay: ParametricEqualizer? = overlayEq,
         freeze: Boolean = layoutFrozen,
+        engineFs: Float = deviceSampleRateHz,
+        freqScale: Float = 1f,
     ): DualBands {
         val total = numBands
-        val fs = deviceSampleRateHz
+        val fs = engineFs
         val n = dpBlockSize(fs)
         val binHz = fs / n
 
-        val frozen = if (freeze) frozenCutoffs else null
+        val frozen = if (freeze && frozenScale == freqScale) frozenCutoffs else null
         val cutoffs = if (frozen != null && frozen.size == total) {
             frozen
         } else {
             adaptiveCutoffs(
-                listOf(responseGrid(leftEq, overlay), responseGrid(rightEq, overlay)),
-                collectAnchors(leftEq, overlay) + collectAnchors(rightEq, overlay),
+                listOf(responseGrid(leftEq, overlay, freqScale), responseGrid(rightEq, overlay, freqScale)),
+                collectAnchors(leftEq, overlay, freqScale) + collectAnchors(rightEq, overlay, freqScale),
                 total,
                 binHz,
-            ).also { if (freeze && layoutFrozen) frozenCutoffs = it }
+            ).also { if (freeze && layoutFrozen) { frozenCutoffs = it; frozenScale = freqScale } }
         }
         return DualBands(
             cutoffs,
-            bandSpaceDeconvolve(leftEq, overlay, cutoffs, n, fs),
-            bandSpaceDeconvolve(rightEq, overlay, cutoffs, n, fs),
+            bandSpaceDeconvolve(leftEq, overlay, cutoffs, n, fs, freqScale),
+            bandSpaceDeconvolve(rightEq, overlay, cutoffs, n, fs, freqScale),
         )
     }
 
-    private fun collectAnchors(eq: ParametricEqualizer, overlay: ParametricEqualizer?): List<Float> {
+    /** Band centres in the engine's frequency space: a centre heard at f sits at f / freqScale there. */
+    private fun collectAnchors(eq: ParametricEqualizer, overlay: ParametricEqualizer?, freqScale: Float): List<Float> {
         val anchors = mutableListOf<Float>()
         for (i in 0 until eq.getBandCount()) {
             val band = eq.getBand(i) ?: continue
             if (!band.enabled) continue
-            if (band.frequency in MIN_FREQ..MAX_FREQ) anchors.add(band.frequency)
+            val f = band.frequency / freqScale
+            if (f in MIN_FREQ..MAX_FREQ) anchors.add(f)
         }
         overlay?.takeIf { it !== eq }?.let { ov ->
             for (i in 0 until ov.getBandCount()) {
                 val band = ov.getBand(i) ?: continue
                 if (!band.enabled) continue
-                if (band.frequency in MIN_FREQ..MAX_FREQ) anchors.add(band.frequency)
+                val f = band.frequency / freqScale
+                if (f in MIN_FREQ..MAX_FREQ) anchors.add(f)
             }
         }
         return anchors
@@ -423,11 +448,13 @@ object ParametricToDpConverter {
         eq: ParametricEqualizer,
         overlay: ParametricEqualizer? = overlayEq,
         freeze: Boolean = layoutFrozen,
+        engineFs: Float = deviceSampleRateHz,
+        freqScale: Float = 1f,
     ): InterleavedBands {
-        val fs = deviceSampleRateHz
+        val fs = engineFs
         val n = dpBlockSize(fs)
 
-        val pre = convertFeatureAware(eq, overlay, freeze)
+        val pre = convertFeatureAware(eq, overlay, freeze, engineFs, freqScale)
         val pc = pre.cutoffs
 
         // Post boundaries: midpoints of consecutive Pre boundaries, topped
@@ -437,7 +464,7 @@ object ParametricToDpConverter {
         postCutoffs[pc.size - 1] = MAX_FREQ
 
         val preGains = FloatArray(pc.size) { pre.gains[it] * 0.5f }
-        val postFit = bandSpaceDeconvolve(eq, overlay, postCutoffs, n, fs)
+        val postFit = bandSpaceDeconvolve(eq, overlay, postCutoffs, n, fs, freqScale)
         val postGains = FloatArray(postCutoffs.size) { postFit[it] * 0.5f }
         return InterleavedBands(pc, preGains, postCutoffs, postGains)
     }
@@ -454,11 +481,13 @@ object ParametricToDpConverter {
         rightEq: ParametricEqualizer,
         overlay: ParametricEqualizer? = overlayEq,
         freeze: Boolean = layoutFrozen,
+        engineFs: Float = deviceSampleRateHz,
+        freqScale: Float = 1f,
     ): DualInterleavedBands {
-        val fs = deviceSampleRateHz
+        val fs = engineFs
         val n = dpBlockSize(fs)
 
-        val pre = convertFeatureAwareDual(leftEq, rightEq, overlay, freeze)
+        val pre = convertFeatureAwareDual(leftEq, rightEq, overlay, freeze, engineFs, freqScale)
         val pc = pre.cutoffs
 
         val postCutoffs = FloatArray(pc.size)
@@ -467,8 +496,8 @@ object ParametricToDpConverter {
 
         val leftPreGains = FloatArray(pc.size) { pre.leftGains[it] * 0.5f }
         val rightPreGains = FloatArray(pc.size) { pre.rightGains[it] * 0.5f }
-        val leftPostFit = bandSpaceDeconvolve(leftEq, overlay, postCutoffs, n, fs)
-        val rightPostFit = bandSpaceDeconvolve(rightEq, overlay, postCutoffs, n, fs)
+        val leftPostFit = bandSpaceDeconvolve(leftEq, overlay, postCutoffs, n, fs, freqScale)
+        val rightPostFit = bandSpaceDeconvolve(rightEq, overlay, postCutoffs, n, fs, freqScale)
         val leftPostGains = FloatArray(postCutoffs.size) { leftPostFit[it] * 0.5f }
         val rightPostGains = FloatArray(postCutoffs.size) { rightPostFit[it] * 0.5f }
         return DualInterleavedBands(
