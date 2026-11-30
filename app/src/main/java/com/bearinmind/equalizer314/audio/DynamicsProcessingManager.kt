@@ -35,6 +35,10 @@ class DynamicsProcessingManager {
         @Volatile
         var outputRateSupplier: (() -> Float?)? = null
 
+        /** Rate to pre-compensate a new effect for when nothing plays yet (last rate music played at); set by EqService. */
+        @Volatile
+        var playbackRateHint: (() -> Float?)? = null
+
         /** Writes MBC bands into any DP — disabled bands get neutral pass-through params (AOSP ignores inUse=false).
          *  [freqScale] = playback rate / engine rate (see ParametricToDpConverter): crossovers are written in the
          *  engine's frequency space, and attack/release scaled because the engine counts its blocks at its own rate. */
@@ -229,10 +233,13 @@ class DynamicsProcessingManager {
             lastRightEq = if (rightEq !== eq) rightEq else null
             // Set BEFORE the band write below — it picks the conversion path from currentInterleave.
             currentInterleave = useInterleave
-            // The engine fixes its bin map at the mixer's rate now; later rate changes are compensated (onOutputRateChanged).
+            // The engine fixes its bin map at the mixer's rate now; later rate changes are compensated (applyPlaybackRate).
+            // Built while idle (e.g. at boot, mixer parked at 48 kHz), the bands start out placed for the rate music
+            // last played at, so the next track is right from its first sample.
             val rateNow = readOutputRate() ?: 0f
+            val hint = try { playbackRateHint?.invoke()?.takeIf { it > 0f } } catch (_: Throwable) { null }
             engineSampleRateHz = rateNow
-            playbackSampleRateHz = rateNow
+            playbackSampleRateHz = hint ?: rateNow
             dynamicsProcessing = DynamicsProcessing(Int.MAX_VALUE, 0, config).apply {
                 // Stage order: limiter → MBC → pre-EQ → enable (never process default bands).
 
@@ -337,13 +344,12 @@ class DynamicsProcessingManager {
     }
 
     /**
-     * Re-reads the mixer rate; when it moved since the last write, re-sends the curve and limiter in place with
-     * the new compensation (no rebuild, so no gap in processing). True when a rewrite happened — the caller then
+     * Places the bands for audio playing at [rate]: re-sends the curve and limiter in place with the new
+     * compensation (no rebuild, so no gap in processing). True when a rewrite happened — the caller then
      * re-applies MBC, whose crossovers depend on the scale too.
      */
-    fun onOutputRateChanged(): Boolean {
-        if (!isActive || engineSampleRateHz <= 0f) return false
-        val rate = readOutputRate() ?: return false
+    fun applyPlaybackRate(rate: Float): Boolean {
+        if (!isActive || engineSampleRateHz <= 0f || rate <= 0f) return false
         if (rate == playbackSampleRateHz) return false
         val before = playbackSampleRateHz
         playbackSampleRateHz = rate
