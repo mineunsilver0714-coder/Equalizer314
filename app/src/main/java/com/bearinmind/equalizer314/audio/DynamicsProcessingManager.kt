@@ -39,22 +39,37 @@ class DynamicsProcessingManager {
         @Volatile
         var playbackRateHint: (() -> Float?)? = null
 
+        /**
+         * True while the output is one whose rate PROPERTY_OUTPUT_SAMPLE_RATE reports (the primary HAL: wired,
+         * speaker); set by EqService. On Bluetooth / USB the effect runs on another output thread, so the reading
+         * says nothing about it and the compensation stays off (freqScale 1, the behaviour before it existed).
+         */
+        @Volatile
+        var rateCompensationAllowed: (() -> Boolean)? = null
+
+        /** Gap between rate reads while an engine is being built (the shortest 48 kHz idle seen on the M308 was 61 ms). */
+        private const val ENGINE_RATE_POLL_MS = 5L
+        /** Builds tried before an engine whose rate could not be pinned down is kept and flagged for a later rebuild. */
+        private const val ENGINE_RATE_ATTEMPTS = 3
+
         /** Writes MBC bands into any DP — disabled bands get neutral pass-through params (AOSP ignores inUse=false).
-         *  [freqScale] = playback rate / engine rate (see ParametricToDpConverter): crossovers are written in the
-         *  engine's frequency space, and attack/release scaled because the engine counts its blocks at its own rate. */
+         *  [freqScale] = playback rate / engine rate (see ParametricToDpConverter): crossovers — and the top band's
+         *  20 kHz edge — are written in the engine's frequency space, and attack/release scaled because the engine
+         *  counts its blocks at its own rate. [maxCutoffHz] must stay below the engine's Nyquist: its MBC loop has no
+         *  bounds check past the last bin. */
         fun writeMbcBands(
             dp: DynamicsProcessing,
             bands: List<MbcBandParams>,
             crossovers: FloatArray,
             thresholdOffsetDb: Float,
             freqScale: Float = 1f,
+            maxCutoffHz: Float = 20000f,
         ) {
             for (i in bands.indices) {
                 val b = bands[i]
-                val cutoff = if (i < crossovers.size) crossovers[i] / freqScale else 20000f
                 // Clamp to the slider ranges here too — a NaN threshold turns the whole output into silence.
                 val offset = thresholdOffsetDb.saneOr(0f, -60f, 0f)
-                val safeCutoff = cutoff.saneOr(20000f, 20f, 20000f)
+                val safeCutoff = mbcCutoffHz(i, crossovers, freqScale, maxCutoffHz)
                 val attack = b.attackMs.saneOr(1f, 0.01f, 500f) * freqScale
                 val release = b.releaseMs.saneOr(100f, 1f, 5000f) * freqScale
                 val knee = b.kneeDb.saneOr(8f, 0.01f, 24f)
@@ -70,6 +85,57 @@ class DynamicsProcessingManager {
                 dp.setMbcBandByChannelIndex(0, i, mbcBand)
                 dp.setMbcBandByChannelIndex(1, i, mbcBand)
             }
+        }
+
+        /** Result of [buildAtStableRate]: what was built, the rate it was built at (0 = unknown), and whether that rate is certain. */
+        internal class RatePinned<T>(val value: T, val rateHz: Float, val stable: Boolean, val attempts: Int)
+
+        /**
+         * Runs [build] while a thread reads the rate every [pollMs]; a read that differs from the one taken before
+         * (a switch, or a switch and back that a single later read would miss) discards the result and builds again.
+         * After [attempts] the last build is returned with stable = false. A rate that cannot be read counts as stable
+         * (0 Hz: no compensation).
+         */
+        internal fun <T> buildAtStableRate(
+            readRate: () -> Float?,
+            build: () -> T,
+            discard: (T) -> Unit,
+            attempts: Int = ENGINE_RATE_ATTEMPTS,
+            pollMs: Long = ENGINE_RATE_POLL_MS,
+        ): RatePinned<T> {
+            var attempt = 0
+            while (true) {
+                attempt++
+                val before = readRate()?.takeIf { it > 0f } ?: 0f
+                val changed = java.util.concurrent.atomic.AtomicBoolean(false)
+                val done = java.util.concurrent.atomic.AtomicBoolean(false)
+                val poller = if (before > 0f) Thread({
+                    while (!done.get()) {
+                        val r = try { readRate() } catch (_: Throwable) { null }
+                        if (r != null && r > 0f && r != before) changed.set(true)
+                        try { Thread.sleep(pollMs) } catch (_: InterruptedException) { return@Thread }
+                    }
+                }, "EqDpRatePoll").apply { isDaemon = true; start() } else null
+                val value = try {
+                    build()
+                } finally {
+                    done.set(true)
+                    poller?.interrupt()
+                    try { poller?.join(100) } catch (_: InterruptedException) {}
+                }
+                val after = readRate()?.takeIf { it > 0f } ?: before
+                val stable = before <= 0f || (!changed.get() && after == before)
+                if (stable || attempt >= attempts) {
+                    return RatePinned(value, if (stable) before else after, stable, attempt)
+                }
+                discard(value)
+            }
+        }
+
+        /** Engine-space cutoff of MBC band [i]: its crossover (the top band: 20 kHz) divided by [freqScale], kept in 20 Hz..[maxCutoffHz]. */
+        internal fun mbcCutoffHz(i: Int, crossovers: FloatArray, freqScale: Float, maxCutoffHz: Float): Float {
+            val heard = if (i < crossovers.size) crossovers[i] else 20000f
+            return (heard / freqScale).saneOr(maxCutoffHz, 20f, maxCutoffHz)
         }
 
         /** Inaudible passthrough band for an MBC stage that must exist but stay off. */
@@ -135,8 +201,44 @@ class DynamicsProcessingManager {
             return if (e > 0f && p > 0f) p / e else 1f
         }
 
+    /** True when the live engine was built while the mixer kept switching rate: its rate is a guess, rebuild it. */
+    @Volatile var engineRateSuspect = false
+        private set
+
+    /** Highest MBC cutoff the live engine can take: just under its Nyquist, never below the 20 kHz slider top. */
+    private val mbcMaxCutoffHz: Float
+        get() = engineSampleRateHz.takeIf { it > 0f }?.let { maxOf(20000f, it * 0.49f) } ?: 20000f
+
     private fun readOutputRate(): Float? =
         try { outputRateSupplier?.invoke()?.takeIf { it > 0f } } catch (_: Throwable) { null }
+
+    private fun compensationAllowed(): Boolean =
+        try { rateCompensationAllowed?.invoke() ?: true } catch (_: Throwable) { true }
+
+    /**
+     * Creates the effect and pins down the rate its engine fixed its bin map at.
+     *
+     * The engine takes the mixer's rate at the moment the constructor sets its architecture; the rate read just
+     * before can be stale if MediaTek Hi-Fi mode switches the mixer in between — or switches it and back again
+     * (a track dropping out for ~60 ms) so a second read alone would look fine. A thread therefore reads the rate
+     * every [ENGINE_RATE_POLL_MS] while the constructor runs; any read that differs throws the engine away and
+     * builds it again. After [ENGINE_RATE_ATTEMPTS] the last one is kept and [engineRateSuspect] set.
+     */
+    private fun createEngine(config: DynamicsProcessing.Config): DynamicsProcessing {
+        val built = buildAtStableRate(
+            readRate = { readOutputRate() },
+            build = { DynamicsProcessing(Int.MAX_VALUE, 0, config) },
+            discard = { try { it.release() } catch (_: Throwable) {} },
+        )
+        engineSampleRateHz = built.rateHz
+        engineRateSuspect = !built.stable
+        if (!built.stable) {
+            Log.w(TAG, "Mixer rate kept switching while the effect was built; engine taken as ${built.rateHz.toInt()} Hz, rebuild pending")
+        } else if (built.attempts > 1) {
+            Log.i(TAG, "Mixer rate switched while the effect was built — rebuilt it (${built.attempts} tries, ${built.rateHz.toInt()} Hz)")
+        }
+        return built.value
+    }
 
     /** EQ off = flat curve at the same level, not a full bypass that jumps the volume. */
     @Volatile var curveBypassed = false
@@ -228,6 +330,9 @@ class DynamicsProcessingManager {
         configBuilder.setPreferredFrameDuration(effectiveFrameMs)
         val config = configBuilder.build()
 
+        // Released on failure: a half-configured effect left behind would keep session 0's control (same priority)
+        // and make every retry's constructor throw until the garbage collector finalised it.
+        var created: DynamicsProcessing? = null
         try {
             lastEq = eq
             lastRightEq = if (rightEq !== eq) rightEq else null
@@ -236,11 +341,13 @@ class DynamicsProcessingManager {
             // The engine fixes its bin map at the mixer's rate now; later rate changes are compensated (applyPlaybackRate).
             // Built while idle (e.g. at boot, mixer parked at 48 kHz), the bands start out placed for the rate music
             // last played at, so the next track is right from its first sample.
-            val rateNow = readOutputRate() ?: 0f
-            val hint = try { playbackRateHint?.invoke()?.takeIf { it > 0f } } catch (_: Throwable) { null }
-            engineSampleRateHz = rateNow
-            playbackSampleRateHz = hint ?: rateNow
-            dynamicsProcessing = DynamicsProcessing(Int.MAX_VALUE, 0, config).apply {
+            val engine = createEngine(config)
+            created = engine
+            val hint = if (compensationAllowed()) {
+                try { playbackRateHint?.invoke()?.takeIf { it > 0f } } catch (_: Throwable) { null }
+            } else null
+            playbackSampleRateHz = hint ?: engineSampleRateHz
+            dynamicsProcessing = engine.apply {
                 // Stage order: limiter → MBC → pre-EQ → enable (never process default bands).
 
                 // Limiter for clipping protection
@@ -289,6 +396,7 @@ class DynamicsProcessingManager {
             return true
         } catch (e: Exception) {
             Log.e(TAG, "Failed to start DynamicsProcessing ($bandCount bands)", e)
+            try { created?.release() } catch (_: Throwable) {}
             dynamicsProcessing = null
             isActive = false
             return false
@@ -749,7 +857,7 @@ class DynamicsProcessingManager {
         if (!mbcEnabled) return
 
         try {
-            writeMbcBands(dp, bands, crossovers, mbcThresholdOffsetDb, freqScale)
+            writeMbcBands(dp, bands, crossovers, mbcThresholdOffsetDb, freqScale, mbcMaxCutoffHz)
 
             // Readback
             val readback = dp.getMbcBandByChannelIndex(0, 0)
