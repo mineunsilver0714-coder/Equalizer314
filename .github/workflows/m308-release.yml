@@ -1,0 +1,62 @@
+name: M308 build release
+
+# Publishes the APK committed in dist-m308/ (Equalizer314 with the M308 sample-rate fix) as its own GitHub
+# release, tag m308-ratefix-v<VERSION>. Separate from release.yml: that one builds with the upstream release key
+# and only reacts to Equalizer314-v* tags. The APK here is uploaded as is (debug-signed), so the release is
+# byte-identical to the committed file. Skips if the release already exists.
+
+on:
+  push:
+    paths:
+      - "dist-m308/**"
+      - ".github/workflows/m308-release.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: m308-release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          lfs: false
+
+      - name: Read version
+        id: ver
+        run: |
+          ver=$(tr -d '[:space:]' < dist-m308/VERSION)
+          apk="dist-m308/Equalizer314-${ver}-beta-m308.apk"
+          if [ -z "$ver" ] || [ ! -f "$apk" ] || [ ! -f dist-m308/RELEASE_NOTES.md ]; then
+            echo "::error::VERSION '$ver' has no matching $apk or RELEASE_NOTES.md"
+            exit 1
+          fi
+          echo "version=$ver" >> "$GITHUB_OUTPUT"
+          echo "apk=$apk" >> "$GITHUB_OUTPUT"
+          echo "tag=m308-ratefix-v$ver" >> "$GITHUB_OUTPUT"
+
+      - name: Check signature
+        run: |
+          apksigner=$(ls "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -1)
+          "$apksigner" verify --print-certs "${{ steps.ver.outputs.apk }}"
+
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.ver.outputs.tag }}
+          VER: ${{ steps.ver.outputs.version }}
+          APK: ${{ steps.ver.outputs.apk }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release $TAG already exists. Nothing to do."
+            exit 0
+          fi
+          gh release create "$TAG" "$APK" \
+            --target "$GITHUB_SHA" \
+            --title "Equalizer314 ${VER}-beta + M308 샘플레이트 보정" \
+            --notes-file dist-m308/RELEASE_NOTES.md
