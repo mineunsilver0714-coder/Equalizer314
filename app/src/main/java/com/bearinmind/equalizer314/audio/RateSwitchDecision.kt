@@ -36,6 +36,12 @@ internal object RateSwitchDecision {
         FINAL,
     }
 
+    /**
+     * A music player is active now that was not at the previous playback callback: a track start or a resume. A
+     * callback for anything else while music plays (a system sound, a player released) is not a start.
+     */
+    fun isNewStart(previous: Set<String>, current: Set<String>): Boolean = current.any { it !in previous }
+
     fun decide(musicActive: Boolean, readHz: Float, parkedHz: Float, sinceStartMs: Long): Step = when {
         !musicActive || readHz <= 0f -> Step.WAIT
         readHz != parkedHz -> Step.FINAL

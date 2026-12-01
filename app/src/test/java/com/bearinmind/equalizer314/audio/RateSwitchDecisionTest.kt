@@ -45,6 +45,19 @@ class RateSwitchDecisionTest {
     }
 
     @Test
+    fun onlyANewlyPlayingMusicPlayerIsAStart() {
+        // Replays the 15:01 M308 bugreport's pattern: track piid 615 plays, a charging sound comes and goes, the
+        // next track 639 starts after 615 stopped, 639 pauses and resumes.
+        assertEquals(true, RateSwitchDecision.isNewStart(emptySet(), setOf("615")))
+        assertEquals(false, RateSwitchDecision.isNewStart(setOf("615"), setOf("615")))  // system sound callback
+        assertEquals(false, RateSwitchDecision.isNewStart(setOf("615"), emptySet()))    // track stopped
+        assertEquals(true, RateSwitchDecision.isNewStart(emptySet(), setOf("639")))     // next track
+        assertEquals(true, RateSwitchDecision.isNewStart(emptySet(), setOf("639")))     // resume after pause
+        assertEquals(true, RateSwitchDecision.isNewStart(setOf("639"), setOf("639", "647")))  // overlapping start
+        assertEquals(false, RateSwitchDecision.isNewStart(setOf("639", "647"), setOf("647")))  // old one leaves
+    }
+
+    @Test
     fun theSecondSlotIsPreparedForTheOtherCommonRate() {
         assertEquals(48000f, DynamicsProcessingManager.otherSlotRate(44100f))
         assertEquals(44100f, DynamicsProcessingManager.otherSlotRate(48000f))

@@ -16,10 +16,11 @@ object RateDiagnostics {
     // Rate switches (EqService)
     @Volatile var lastFromHz = 0f
     @Volatile var lastToHz = 0f
-    /** Player-start callback to the placement switch, ms; -1 = applied by the slower backup check. */
+    /** Music start to the placement switch, ms; -1 = applied by the slower backup check. */
     @Volatile var lastDetectMs = -1L
     @Volatile var lastWasSlotFlip = false
     @Volatile var switches = 0
+    /** Music starts (a player newly playing, resumes included) watched; other playback changes are not counted. */
     @Volatile var startsWatched = 0
     /**
      * Longest time a playing track still read the parked rate before Hi-Fi mode switched the mixer, ms (-1 = none

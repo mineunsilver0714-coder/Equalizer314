@@ -108,11 +108,12 @@ class EqService : Service() {
         )
         /**
          * System usages that never flatten the curve: UI clicks and sound effects. They last a few tens of ms, so a
-         * flattened mix only toggles the EQ audibly under the music — and SoundPool, which plays most of them,
-         * reports "started" but never "stopped" on Android 9, so each new click player read as a 10 s system sound
-         * (seen on an Oilsky M308: a Google Play services player stayed "started" for half a minute). The player
-         * type that would single SoundPool out is anonymised for apps without MODIFY_AUDIO_ROUTING, so the usage
-         * is what is filtered on.
+         * flattened mix only toggles the EQ audibly under the music. On an Oilsky M308 (Android 9) the ones seen
+         * during music were the charging sound, a MediaPlayer that flattened the curve for 30–150 ms. SoundPool
+         * clicks never got here on Android 9: its PlaybackActivityMonitor logs a SoundPool's "started" in the
+         * playback event log and then drops it (SoundPool state is not tracked), so the player stays inactive and
+         * the list given to apps leaves it out. The player type is anonymised for apps without
+         * MODIFY_AUDIO_ROUTING, so the usage is what is filtered on.
          */
         private val NO_BYPASS_USAGES = setOf(
             AudioAttributes.USAGE_ASSISTANCE_SONIFICATION,
@@ -412,6 +413,10 @@ class EqService : Service() {
     @Volatile private var lastMusicActiveAtMs = 0L
     private var rateBurstStartMs = 0L
     private var rateBurstAllowed = false
+    /** Music players active at the previous playback callback; one active now that was not is a start. */
+    private var lastActiveMusicKeys: Set<String> = emptySet()
+    /** When the latest music start was seen; -1 = none yet. */
+    private var musicStartMs = -1L
     /** First reading of this start that showed music playing while the mixer still read the parked rate; -1 = none. */
     private var burstParkedSeenAtMs = -1L
     /** This start applied the parked rate as a guess. */
@@ -427,19 +432,34 @@ class EqService : Service() {
     }
     private val rateWatchCallback = object : AudioManager.AudioPlaybackCallback() {
         override fun onPlaybackConfigChanged(configs: MutableList<AudioPlaybackConfiguration>?) {
-            if (configs.orEmpty().none { it.audioAttributes.usage in MEDIA_USAGES }) return
+            val music = configs.orEmpty().filter { it.audioAttributes.usage in MEDIA_USAGES }
+            val keys = music.mapTo(HashSet()) { playerKey(it) }
+            val newStart = RateSwitchDecision.isNewStart(lastActiveMusicKeys, keys)
+            lastActiveMusicKeys = keys
+            if (music.isEmpty()) return
+            // Any change while music plays restarts the watch (a system sound could move the mixer too), but only a
+            // music player that was not active before is a start: it alone resets the start-bound readouts.
             rateWatchHandler.removeCallbacks(rateBurst)
-            rateBurstStartMs = android.os.SystemClock.uptimeMillis()
-            burstParkedSeenAtMs = -1L
-            burstGuessApplied = false
+            val now = android.os.SystemClock.uptimeMillis()
+            rateBurstStartMs = now
+            if (newStart) {
+                musicStartMs = now
+                burstParkedSeenAtMs = -1L
+                burstGuessApplied = false
+            }
             rateBurstAllowed = dynamicsManager.isActive &&
                 !EqPreferencesManager(this@EqService).usesSessionProcessing() && isPrimaryRoute()
             if (rateBurstAllowed) {
-                RateDiagnostics.startsWatched++
+                if (newStart) RateDiagnostics.startsWatched++
                 rateWatchHandler.post(rateBurst)
             }
         }
     }
+
+    /** What a switch is timed from: the music start if this watch began within its window, else the watch's trigger. */
+    private fun switchTimingRefMs(): Long =
+        if (musicStartMs >= 0 && rateBurstStartMs - musicStartMs <= RateSwitchDecision.WINDOW_MS) musicStartMs
+        else rateBurstStartMs
 
     /** One reading on the rate thread; applies the rate when [RateSwitchDecision] says it can be trusted. */
     private fun pollRateOnce(sinceStartMs: Long): RateSwitchDecision.Step {
@@ -467,13 +487,13 @@ class EqService : Service() {
             if (dynamicsManager.slotSwitchReady()) {
                 // Stage flip: done here, on this thread, within a few ms of the switch.
                 if (dynamicsManager.applyPlaybackRate(rate)) {
-                    noteSwitch(from, rate, now - rateBurstStartMs)
+                    noteSwitch(from, rate, now - switchTimingRefMs())
                     if (step == RateSwitchDecision.Step.TENTATIVE) burstGuessApplied = true
                     watchdogHandler.post { rememberPlaybackRate(rate); applyPersistedMbcConfig() }
                 }
             } else {
                 // A full rewrite snapshots the live EQs, which the UI edits on the main thread: do it there.
-                val detectMs = now - rateBurstStartMs
+                val detectMs = now - switchTimingRefMs()
                 watchdogHandler.post {
                     if (dynamicsManager.applyPlaybackRate(rate)) {
                         noteSwitch(from, rate, detectMs)
