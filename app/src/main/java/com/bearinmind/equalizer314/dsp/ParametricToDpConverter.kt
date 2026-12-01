@@ -90,9 +90,15 @@ object ParametricToDpConverter {
      * can't render the boundary). Two sub-20 Hz seeds give bins 0/1
      * independent stairs to shape the lowest octave.
      */
-    private fun responseGrid(eq: ParametricEqualizer, ov: ParametricEqualizer?, freqScale: Float): FloatArray {
+    /**
+     * Top of the layout grid in the engine's frequency space: 20 kHz HEARD. With a 48 kHz engine playing 44.1 kHz audio
+     * that is 21.8 kHz in engine space — a fixed 20 kHz stopped the grid at 18.4 kHz heard, so nothing above got stairs
+     * of its own (simulated: −2.4 dB at 18.6 kHz on a Cadenza preset). Kept under the engine's Nyquist.
+     */
+    private fun gridMaxHz(fs: Float, freqScale: Float): Float = (20000f / freqScale).coerceIn(2000f, fs * 0.49f)
+
+    private fun responseGrid(eq: ParametricEqualizer, ov: ParametricEqualizer?, freqScale: Float, gMax: Float): FloatArray {
         val gMin = 10f
-        val gMax = 20000f
         val logSpan = ln(gMax / gMin)
         return FloatArray(GRID_SIZE) {
             respond(eq, ov, gMin * kotlin.math.exp(logSpan * it / (GRID_SIZE - 1)), freqScale)
@@ -104,9 +110,9 @@ object ParametricToDpConverter {
         anchors: List<Float>,
         total: Int,
         binHz: Float,
+        gMax: Float,
     ): FloatArray {
         val gMin = 10f
-        val gMax = 20000f
         val logSpan = ln(gMax / gMin)
         fun gi(f: Float): Int {
             val fc = f.coerceIn(gMin, gMax)
@@ -293,7 +299,9 @@ object ParametricToDpConverter {
         numBands = when {
             count <= 32 -> 32
             count <= 127 -> 127
-            else -> 128
+            count < 256 -> 128
+            // Pre-AIDL engines (Android ≤ 13: the effect runs in audioserver, no AidlConversionDp clamp) take more.
+            else -> 256
         }
     }
 
@@ -357,7 +365,8 @@ object ParametricToDpConverter {
         val cutoffs = if (frozen != null && frozen.size == total) {
             frozen
         } else {
-            adaptiveCutoffs(listOf(responseGrid(eq, overlay, freqScale)), collectAnchors(eq, overlay, freqScale), total, binHz).also {
+            val gMax = gridMaxHz(fs, freqScale)
+            adaptiveCutoffs(listOf(responseGrid(eq, overlay, freqScale, gMax)), collectAnchors(eq, overlay, freqScale), total, binHz, gMax).also {
                 if (freeze && layoutFrozen) { frozenCutoffs = it; frozenScale = freqScale }
             }
         }
@@ -387,11 +396,13 @@ object ParametricToDpConverter {
         val cutoffs = if (frozen != null && frozen.size == total) {
             frozen
         } else {
+            val gMax = gridMaxHz(fs, freqScale)
             adaptiveCutoffs(
-                listOf(responseGrid(leftEq, overlay, freqScale), responseGrid(rightEq, overlay, freqScale)),
+                listOf(responseGrid(leftEq, overlay, freqScale, gMax), responseGrid(rightEq, overlay, freqScale, gMax)),
                 collectAnchors(leftEq, overlay, freqScale) + collectAnchors(rightEq, overlay, freqScale),
                 total,
                 binHz,
+                gMax,
             ).also { if (freeze && layoutFrozen) { frozenCutoffs = it; frozenScale = freqScale } }
         }
         return DualBands(
