@@ -1,3 +1,5 @@
+> **새 버전이 있습니다:** [m308-ratefix-v0.0.23.4](https://github.com/mineunsilver0714-coder/Equalizer314/releases/tag/m308-ratefix-v0.0.23.4) — 레이트 슬롯마다 밴드를 256개 넣어서, 인터리브를 쓰지 않아도 해상도가 같습니다.
+
 Oilsky M308(MediaTek, Android 9)에서 Hi-Fi 모드와 함께 쓰기 위한 빌드입니다. [0.0.23.2](https://github.com/mineunsilver0714-coder/Equalizer314/releases/tag/m308-ratefix-v0.0.23.2)에서 하나를 바꿨습니다. 곡이 넘어가며 샘플레이트가 바뀔 때(44.1 ↔ 48kHz), 곡 맨 앞 0.1~0.25초 동안 EQ 밴드가 어긋나던 문제입니다.
 
 ## 무엇이 바뀌었나
