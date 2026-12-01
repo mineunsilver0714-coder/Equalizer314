@@ -199,7 +199,10 @@ class EqService : Service() {
     // Volume change listener
     private val volumeReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
-            updateNotification()
+            // One volume key press sends several broadcasts (5-17 posts/s seen, over Android's rate limit, which then
+            // drops posts): coalesce them into one update.
+            notifVolumeHandler.removeCallbacks(notifVolumeRunnable)
+            notifVolumeHandler.postDelayed(notifVolumeRunnable, 200L)
             // MBC volume compensation: re-apply thresholds at the new volume.
             if (EqPreferencesManager(this@EqService).getMbcVolumeCompEnabled()) {
                 mbcCompHandler.removeCallbacks(mbcCompRunnable)
@@ -208,6 +211,8 @@ class EqService : Service() {
         }
     }
 
+    private val notifVolumeHandler = android.os.Handler(android.os.Looper.getMainLooper())
+    private val notifVolumeRunnable = Runnable { updateNotification() }
     private val mbcCompHandler = android.os.Handler(android.os.Looper.getMainLooper())
     private val mbcCompRunnable = Runnable { applyPersistedMbcConfig() }
 
@@ -387,7 +392,9 @@ class EqService : Service() {
             return
         }
         pendingOutputRate = 0f
+        val from = dynamicsManager.playbackSampleRateHz
         if (dynamicsManager.applyPlaybackRate(rate)) {
+            noteSwitch(from, rate, -1L)
             rememberPlaybackRate(rate)
             applyPersistedMbcConfig()
         }
@@ -405,6 +412,10 @@ class EqService : Service() {
     @Volatile private var lastMusicActiveAtMs = 0L
     private var rateBurstStartMs = 0L
     private var rateBurstAllowed = false
+    /** First reading of this start that showed music playing while the mixer still read the parked rate; -1 = none. */
+    private var burstParkedSeenAtMs = -1L
+    /** This start applied the parked rate as a guess. */
+    private var burstGuessApplied = false
     private val rateBurst = object : Runnable {
         override fun run() {
             val since = android.os.SystemClock.uptimeMillis() - rateBurstStartMs
@@ -419,9 +430,14 @@ class EqService : Service() {
             if (configs.orEmpty().none { it.audioAttributes.usage in MEDIA_USAGES }) return
             rateWatchHandler.removeCallbacks(rateBurst)
             rateBurstStartMs = android.os.SystemClock.uptimeMillis()
+            burstParkedSeenAtMs = -1L
+            burstGuessApplied = false
             rateBurstAllowed = dynamicsManager.isActive &&
                 !EqPreferencesManager(this@EqService).usesSessionProcessing() && isPrimaryRoute()
-            if (rateBurstAllowed) rateWatchHandler.post(rateBurst)
+            if (rateBurstAllowed) {
+                RateDiagnostics.startsWatched++
+                rateWatchHandler.post(rateBurst)
+            }
         }
     }
 
@@ -432,21 +448,49 @@ class EqService : Service() {
         val active = am.isMusicActive
         val rate = am.getProperty(AudioManager.PROPERTY_OUTPUT_SAMPLE_RATE)?.toFloatOrNull() ?: 0f
         noteMixerState(active, rate)
+        val now = android.os.SystemClock.uptimeMillis()
+        if (active && rate > 0f) {
+            if (rate == parkedRateHz) {
+                if (burstParkedSeenAtMs < 0) burstParkedSeenAtMs = now
+            } else if (burstParkedSeenAtMs >= 0) {
+                // Playing yet still parked, then switched: the window a parked-rate reading cannot be trusted in.
+                val waited = now - burstParkedSeenAtMs
+                if (waited > RateDiagnostics.longestParkedBeforeSwitchMs) RateDiagnostics.longestParkedBeforeSwitchMs = waited
+                if (burstGuessApplied) RateDiagnostics.guessesUndone++
+                burstParkedSeenAtMs = -1L
+                burstGuessApplied = false
+            }
+        }
         val step = RateSwitchDecision.decide(active, rate, parkedRateHz, sinceStartMs)
         if (step != RateSwitchDecision.Step.WAIT && rate != dynamicsManager.playbackSampleRateHz) {
+            val from = dynamicsManager.playbackSampleRateHz
             if (dynamicsManager.slotSwitchReady()) {
                 // Stage flip: done here, on this thread, within a few ms of the switch.
                 if (dynamicsManager.applyPlaybackRate(rate)) {
+                    noteSwitch(from, rate, now - rateBurstStartMs)
+                    if (step == RateSwitchDecision.Step.TENTATIVE) burstGuessApplied = true
                     watchdogHandler.post { rememberPlaybackRate(rate); applyPersistedMbcConfig() }
                 }
             } else {
                 // A full rewrite snapshots the live EQs, which the UI edits on the main thread: do it there.
+                val detectMs = now - rateBurstStartMs
                 watchdogHandler.post {
-                    if (dynamicsManager.applyPlaybackRate(rate)) { rememberPlaybackRate(rate); applyPersistedMbcConfig() }
+                    if (dynamicsManager.applyPlaybackRate(rate)) {
+                        noteSwitch(from, rate, detectMs)
+                        rememberPlaybackRate(rate); applyPersistedMbcConfig()
+                    }
                 }
             }
         }
         return step
+    }
+
+    private fun noteSwitch(from: Float, to: Float, detectMs: Long) {
+        RateDiagnostics.lastFromHz = from
+        RateDiagnostics.lastToHz = to
+        RateDiagnostics.lastDetectMs = detectMs
+        RateDiagnostics.lastWasSlotFlip = dynamicsManager.lastSwitchWasSlotFlip
+        RateDiagnostics.switches++
     }
 
     /** Tracks when music last played and learns the parked rate from readings taken well after it stopped. */

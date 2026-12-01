@@ -330,6 +330,23 @@ class DynamicsProcessingManager {
         true
     }
 
+    /** True when the last applyPlaybackRate was a stage flip (false: a rewrite). */
+    @Volatile var lastSwitchWasSlotFlip = false
+        private set
+
+    /** Mirrors the live layout into [RateDiagnostics] for the Experimental screen. */
+    private fun publishDiagnostics() {
+        RateDiagnostics.bands = if (isActive) currentBandCount else 0
+        RateDiagnostics.engineHz = engineSampleRateHz
+        RateDiagnostics.layout = when {
+            !isActive -> ""
+            slotLayoutLive -> "Rate slots"
+            currentInterleave -> "Interleave"
+            else -> "Single stage"
+        }
+        RateDiagnostics.heardSlotHz = if (slotLayoutLive) slotRateHz[activeSlot] else 0f
+    }
+
     /** A rate switch right now would be a stage flip (no band rewrite), safe to call from any thread. */
     fun slotSwitchReady(): Boolean = slotLayoutLive && slotModeAllowed()
 
@@ -546,6 +563,7 @@ class DynamicsProcessingManager {
             currentBandCount = bandCount
             liveMbcBandCount = mbcStageBandCount
             isActive = true
+            publishDiagnostics()
             Log.d(TAG, "DynamicsProcessing started with $bandCount bands (interleave=$useInterleave)")
             // Diagnostic readback: engine-accepted vs requested (catches OEM clamping).
             try {
@@ -635,8 +653,10 @@ class DynamicsProcessingManager {
             false
         }
         playbackSampleRateHz = rate
+        lastSwitchWasSlotFlip = switched
         if (switched) {
             updateLimiter()
+            publishDiagnostics()
         } else if (!rewriteInPlace()) {
             playbackSampleRateHz = before
             return false
@@ -932,6 +952,7 @@ class DynamicsProcessingManager {
             // Stage kept for the rate slots but unused by this layout: off, so stale stairs are never heard.
             setStageEnabled(dp, 1, false)
         }
+        publishDiagnostics()
     }
 
     /** Slot-layout write: the heard slot now, the other one after edits settle (see [scheduleInactiveSlot]). */
@@ -996,6 +1017,7 @@ class DynamicsProcessingManager {
                 inactiveSlotStale = !written
             }
         }
+        publishDiagnostics()
         if (inactiveSlotStale) scheduleInactiveSlot(dp)
     }
 
@@ -1189,6 +1211,7 @@ class DynamicsProcessingManager {
         currentBandCount = 0
         liveMbcBandCount = 0
         isActive = false
+        publishDiagnostics()
         Log.d(TAG, "DynamicsProcessing stopped")
     }
 }

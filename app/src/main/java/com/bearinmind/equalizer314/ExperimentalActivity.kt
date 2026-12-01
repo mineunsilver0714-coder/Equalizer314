@@ -34,14 +34,22 @@ class ExperimentalActivity : AppCompatActivity() {
             }
     }
 
-    // Auto-gain moved to the main settings; DP Band Count is read-only (the converter always uses the full table).
+    // Auto-gain moved to the main settings; DP Band Count is read-only: what the live engine runs, from RateDiagnostics.
     private fun setupDpBandCount() {
-        // Reflect what the NEXT DP start will use: 32 in Compat Mode, else 128.
-        findViewById<android.widget.TextView>(R.id.expDpBandCountValue).text =
-            if (eqPrefs.getDpCompatMode())
-                com.bearinmind.equalizer314.audio.DynamicsProcessingManager.COMPAT_BAND_COUNT.toString()
-            else "128"
+        val d = com.bearinmind.equalizer314.audio.RateDiagnostics
+        findViewById<android.widget.TextView>(R.id.expDpBandCountValue).text = d.bandText()
+        findViewById<android.widget.TextView>(R.id.expDpBandCountDetail).text = d.summary()
     }
+
+    // The engine state and rate-switch figures change while music plays: refresh them while this screen is shown.
+    private val diagHandler = android.os.Handler(android.os.Looper.getMainLooper())
+    private val diagRefresh = object : Runnable {
+        override fun run() {
+            setupDpBandCount()
+            diagHandler.postDelayed(this, 1000L)
+        }
+    }
+
 
     // "Add more EQ bands" (issue #31): on → cap 64, off → 16; applies on the next band add.
     private fun setupMaxEqBands() {
@@ -841,9 +849,11 @@ class ExperimentalActivity : AppCompatActivity() {
             androidx.core.content.ContextCompat.RECEIVER_NOT_EXPORTED,
         )
         syncVirtualSurround()
+        diagHandler.post(diagRefresh)
     }
 
     override fun onPause() {
+        diagHandler.removeCallbacks(diagRefresh)
         super.onPause()
         try { unregisterReceiver(vsStateReceiver) } catch (_: Exception) {}
         // Leaving with TV Mode armed but nothing connected is accidental — reset to Off; a live link survives.
