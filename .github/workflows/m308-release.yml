@@ -4,6 +4,7 @@ name: M308 build release
 # release, tag m308-ratefix-v<VERSION>. Separate from release.yml: that one builds with the upstream release key
 # and only reacts to Equalizer314-v* tags. The APK here is uploaded as is (debug-signed), so the release is
 # byte-identical to the committed file. If the release already exists, only its notes are updated.
+# dist-m308/notes/<version>.md, when present, replaces the notes of the older release m308-ratefix-v<version>.
 
 on:
   push:
@@ -63,3 +64,19 @@ jobs:
             --target "$GITHUB_SHA" \
             --title "Equalizer314 ${VER}-beta + M308 샘플레이트 보정" \
             --notes-file dist-m308/RELEASE_NOTES.md
+
+      - name: Correct older release notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          shopt -s nullglob
+          for f in dist-m308/notes/*.md; do
+            v=$(basename "$f" .md)
+            if gh release view "m308-ratefix-v$v" >/dev/null 2>&1; then
+              # Notes only: the APK of a published version never changes.
+              gh release edit "m308-ratefix-v$v" --notes-file "$f"
+              echo "Notes of m308-ratefix-v$v replaced from $f"
+            else
+              echo "::warning::$f names no published release"
+            fi
+          done
