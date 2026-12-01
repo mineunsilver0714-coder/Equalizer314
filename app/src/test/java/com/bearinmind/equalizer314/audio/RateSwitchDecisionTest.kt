@@ -25,11 +25,11 @@ class RateSwitchDecisionTest {
     }
 
     @Test
-    fun theParkedRateWaitsForAPossibleSwitch() {
-        // Reading 48 kHz 10 ms after the start may be the parked mixer before a switch to 44.1 kHz (seen up to 28 ms).
-        assertEquals(Step.WAIT, RateSwitchDecision.decide(true, 48000f, parked, 10))
-        assertEquals(Step.WAIT, RateSwitchDecision.decide(true, 48000f, parked, RateSwitchDecision.SETTLE_MS - 1))
-        assertEquals(Step.TENTATIVE, RateSwitchDecision.decide(true, 48000f, parked, RateSwitchDecision.SETTLE_MS))
+    fun theParkedRateWhilePlayingIsActedOnAtOnce() {
+        // On the M308 music never read as playing before Hi-Fi mode's switch: a parked reading while playing is a
+        // 48 kHz track. It is still only tentative, so a switch that does come later wins.
+        assertEquals(Step.TENTATIVE, RateSwitchDecision.decide(true, 48000f, parked, 0))
+        assertEquals(Step.TENTATIVE, RateSwitchDecision.decide(true, 48000f, parked, 3))
     }
 
     @Test
@@ -39,10 +39,9 @@ class RateSwitchDecisionTest {
     }
 
     @Test
-    fun theSettleWindowCoversTheSlowestSwitchSeen() {
-        // 28 ms from player start to switch on the M308; a later switch is still caught within the window.
-        assert(RateSwitchDecision.SETTLE_MS > 28)
-        assert(RateSwitchDecision.WINDOW_MS >= 4 * RateSwitchDecision.SETTLE_MS)
+    fun theWatchOutlastsTheSlowestSwitchSeen() {
+        // Up to 34 ms from player start to switch on the M308: watching stays on well past that.
+        assert(RateSwitchDecision.WINDOW_MS >= 4 * 34)
     }
 
     @Test

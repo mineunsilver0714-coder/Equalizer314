@@ -4,20 +4,24 @@ package com.bearinmind.equalizer314.audio
  * Reads the mixer rate right after a music player starts and decides when a reading can be acted on.
  *
  * MediaTek Hi-Fi mode parks the idle mixer at one rate (48 kHz on the Oilsky M308) and switches it to the track's
- * rate before the track's first sample is mixed (seen 9–28 ms after AudioService logs the player start). So:
+ * rate before the track's first sample is mixed. Measured on the M308 (0.0.23.5 readout + bugreport, 25 starts):
+ * 44.1 kHz tracks — switch 18–34 ms after AudioService's player start, track added 1–2 ms after the switch;
+ * 48 kHz tracks — no switch, track added 1–3 ms after the player start; and music never read as playing while the
+ * mixer still showed the parked rate before a switch. So:
  * - a reading other than the parked rate is the track's rate: act on it at once;
- * - a reading of the parked rate may come before the switch: act on it only after [SETTLE_MS], and keep polling
- *   until [WINDOW_MS] so a late switch is still caught.
+ * - a reading of the parked rate while music plays is a parked-rate track: act on it at once too ([SETTLE_MS] = 0),
+ *   and keep polling until [WINDOW_MS] so that a switch arriving anyway still wins (counted as a guess undone).
  */
 internal object RateSwitchDecision {
     /** Gap between readings while a start is being watched. */
     const val POLL_MS = 4L
     /**
-     * How long a reading of the parked rate must stand before it is taken as the track's rate: longer than the slowest
-     * switch seen (28 ms). A wrong guess costs nothing audible — the switch is seen on the next reading, and the engine
-     * applies a slot switch to audio that entered up to one hop (~43 ms) before it.
+     * How long a reading of the parked rate must stand before it is taken as the track's rate. 0: on the M308 the
+     * switch always came before music read as playing. Was 32 ms; simulated on the AOSP engine with the measured
+     * timings, the first 4 kHz burst of a 48 kHz track after a 44.1 kHz one passed 2 of 16 track-start phases with the
+     * wait and 14 of 16 without it.
      */
-    const val SETTLE_MS = 32L
+    const val SETTLE_MS = 0L
     /** How long after a start the mixer is watched. */
     const val WINDOW_MS = 300L
     /** Silence after which a reading is taken as the parked rate (the mixer parks ~40 ms after the last track ends). */

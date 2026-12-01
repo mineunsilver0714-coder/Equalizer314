@@ -319,9 +319,14 @@ class DynamicsProcessingManager {
         if (slotRateHz[target] != rate || inactiveSlotStale) {
             if (!fillSlotLocked(dp, target, rate)) return false
         }
-        // Old stage off first: a block caught between the calls is flat, never the curve twice.
-        setStageEnabled(dp, cur, false)
-        setStageEnabled(dp, target, true)
+        // Per channel, old stage off then new on: an engine block caught between two calls sees that channel flat for
+        // one block — never the curve twice — and the off-to-on gap is one call, not two.
+        val off = DynamicsProcessing.Eq(true, false, 0)
+        val on = DynamicsProcessing.Eq(true, true, 0)
+        for (ch in 0..1) {
+            if (cur == 0) dp.setPreEqByChannelIndex(ch, off) else dp.setPostEqByChannelIndex(ch, off)
+            if (target == 0) dp.setPreEqByChannelIndex(ch, on) else dp.setPostEqByChannelIndex(ch, on)
+        }
         activeSlot = target
         // Set with the flip: a band write reading the rate outside this lock would re-place the heard slot.
         playbackSampleRateHz = rate
