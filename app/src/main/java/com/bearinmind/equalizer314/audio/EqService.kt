@@ -370,8 +370,11 @@ class EqService : Service() {
             return
         }
         val am = getSystemService(AudioManager::class.java) ?: return
-        if (!am.isMusicActive) { pendingOutputRate = 0f; return }
-        val rate = am.getProperty(AudioManager.PROPERTY_OUTPUT_SAMPLE_RATE)?.toFloatOrNull()?.takeIf { it > 0f } ?: return
+        val musicActive = am.isMusicActive
+        val reading = am.getProperty(AudioManager.PROPERTY_OUTPUT_SAMPLE_RATE)?.toFloatOrNull() ?: 0f
+        noteMixerState(musicActive, reading)
+        if (!musicActive) { pendingOutputRate = 0f; return }
+        val rate = reading.takeIf { it > 0f } ?: return
         if (rate == dynamicsManager.playbackSampleRateHz) {
             pendingOutputRate = 0f
             // Also covers an effect built mid-track, which starts out placed for the playing rate without a switch.
@@ -390,6 +393,68 @@ class EqService : Service() {
         }
     }
     private var pendingOutputRate = 0f
+
+    // ---- Fast rate detection: Hi-Fi mode switches the mixer just before a track's first sample ----
+    // Its own thread, so a busy main thread (UI, notification) never delays it; the 5 s watchdog above stays as backstop.
+    private val rateWatchThread = android.os.HandlerThread("EqRateWatch").apply { start() }
+    private val rateWatchHandler = android.os.Handler(rateWatchThread.looper).apply {
+        post { try { android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_AUDIO) } catch (_: Throwable) {} }
+    }
+    /** Rate Hi-Fi mode parks the idle mixer at; learned while nothing has played for a while. */
+    @Volatile private var parkedRateHz = 48000f
+    @Volatile private var lastMusicActiveAtMs = 0L
+    private var rateBurstStartMs = 0L
+    private var rateBurstAllowed = false
+    private val rateBurst = object : Runnable {
+        override fun run() {
+            val since = android.os.SystemClock.uptimeMillis() - rateBurstStartMs
+            val step = try { pollRateOnce(since) } catch (_: Throwable) { RateSwitchDecision.Step.FINAL }
+            if (step != RateSwitchDecision.Step.FINAL && since < RateSwitchDecision.WINDOW_MS) {
+                rateWatchHandler.postDelayed(this, RateSwitchDecision.POLL_MS)
+            }
+        }
+    }
+    private val rateWatchCallback = object : AudioManager.AudioPlaybackCallback() {
+        override fun onPlaybackConfigChanged(configs: MutableList<AudioPlaybackConfiguration>?) {
+            if (configs.orEmpty().none { it.audioAttributes.usage in MEDIA_USAGES }) return
+            rateWatchHandler.removeCallbacks(rateBurst)
+            rateBurstStartMs = android.os.SystemClock.uptimeMillis()
+            rateBurstAllowed = dynamicsManager.isActive &&
+                !EqPreferencesManager(this@EqService).usesSessionProcessing() && isPrimaryRoute()
+            if (rateBurstAllowed) rateWatchHandler.post(rateBurst)
+        }
+    }
+
+    /** One reading on the rate thread; applies the rate when [RateSwitchDecision] says it can be trusted. */
+    private fun pollRateOnce(sinceStartMs: Long): RateSwitchDecision.Step {
+        if (!rateBurstAllowed || !dynamicsManager.isActive) return RateSwitchDecision.Step.FINAL
+        val am = getSystemService(AudioManager::class.java) ?: return RateSwitchDecision.Step.FINAL
+        val active = am.isMusicActive
+        val rate = am.getProperty(AudioManager.PROPERTY_OUTPUT_SAMPLE_RATE)?.toFloatOrNull() ?: 0f
+        noteMixerState(active, rate)
+        val step = RateSwitchDecision.decide(active, rate, parkedRateHz, sinceStartMs)
+        if (step != RateSwitchDecision.Step.WAIT && rate != dynamicsManager.playbackSampleRateHz) {
+            if (dynamicsManager.slotSwitchReady()) {
+                // Stage flip: done here, on this thread, within a few ms of the switch.
+                if (dynamicsManager.applyPlaybackRate(rate)) {
+                    watchdogHandler.post { rememberPlaybackRate(rate); applyPersistedMbcConfig() }
+                }
+            } else {
+                // A full rewrite snapshots the live EQs, which the UI edits on the main thread: do it there.
+                watchdogHandler.post {
+                    if (dynamicsManager.applyPlaybackRate(rate)) { rememberPlaybackRate(rate); applyPersistedMbcConfig() }
+                }
+            }
+        }
+        return step
+    }
+
+    /** Tracks when music last played and learns the parked rate from readings taken well after it stopped. */
+    private fun noteMixerState(musicActive: Boolean, rate: Float) {
+        val now = android.os.SystemClock.uptimeMillis()
+        if (musicActive) lastMusicActiveAtMs = now
+        else if (rate > 0f && now - lastMusicActiveAtMs > RateSwitchDecision.PARK_LEARN_MS) parkedRateHz = rate
+    }
 
     /** Stores the rate music plays at, the one a new effect is placed for while nothing plays (e.g. after a reboot). */
     private fun rememberPlaybackRate(rate: Float) {
@@ -722,6 +787,8 @@ class EqService : Service() {
         // Register unconditionally — needs no permission, short-circuits when DP is off.
         getSystemService(AudioManager::class.java)
             ?.registerAudioPlaybackCallback(systemSoundCallback, null)
+        getSystemService(AudioManager::class.java)
+            ?.registerAudioPlaybackCallback(rateWatchCallback, rateWatchHandler)
 
         // Device auto-switching lives here so it works with MainActivity closed.
         val eqPrefs = EqPreferencesManager(this)
@@ -1426,7 +1493,11 @@ class EqService : Service() {
         try {
             getSystemService(AudioManager::class.java)
                 ?.unregisterAudioPlaybackCallback(systemSoundCallback)
+            getSystemService(AudioManager::class.java)
+                ?.unregisterAudioPlaybackCallback(rateWatchCallback)
         } catch (_: Exception) {}
+        rateWatchHandler.removeCallbacksAndMessages(null)
+        rateWatchThread.quitSafely()
         stopRouteSelectionWatcher()
         stopLegacyRouteWatcher()
         routingMonitor?.stop()

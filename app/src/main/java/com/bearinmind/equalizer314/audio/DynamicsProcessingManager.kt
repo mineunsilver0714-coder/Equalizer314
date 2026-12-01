@@ -47,6 +47,22 @@ class DynamicsProcessingManager {
         @Volatile
         var rateCompensationAllowed: (() -> Boolean)? = null
 
+        /**
+         * Rate slots: with MBC off, Pre-EQ holds the curve placed for one playback rate and Post-EQ the curve placed
+         * for the other, and only the stage matching the mixer's rate is enabled. A rate switch is then two stage
+         * flags per channel (Eq with 0 bands: one binder call each) instead of rewriting ~130 bands per stage and
+         * channel, so the bands move within one engine block. Set when an OEM rejects the Post-EQ stage.
+         */
+        @Volatile
+        var postStageRejected = false
+        /** Post-EQ stage allocated: the interleave's second staircase, or the second rate slot. */
+        val allocatePostStage: Boolean get() = !compatMode && !postStageRejected
+        /** Quiet time after an edit before the inactive slot is refitted (keeps drags at one write per frame). */
+        private const val INACTIVE_SLOT_DELAY_MS = 400L
+
+        /** The rate the second slot is prepared for: the other CD/DVD rate. */
+        internal fun otherSlotRate(rate: Float): Float = if (rate == 44100f) 48000f else 44100f
+
         /** Gap between rate reads while an engine is being built (the shortest 48 kHz idle seen on the M308 was 61 ms). */
         private const val ENGINE_RATE_POLL_MS = 5L
         /** Builds tried before an engine whose rate could not be pinned down is kept and flagged for a later rebuild. */
@@ -181,6 +197,12 @@ class DynamicsProcessingManager {
 
     // MBC
     var mbcEnabled: Boolean = false
+        set(value) {
+            val changed = field != value
+            field = value
+            // A rate slot on Post-EQ would sit after MBC: MBC on puts the whole curve back on Pre-EQ, off restores the slots.
+            if (changed && isActive) rewriteInPlace()
+        }
     var mbcBandCount: Int = 3
     /** MBC bands allocated in the live DP; only a change here needs a rebuild. */
     @Volatile var liveMbcBandCount = 0
@@ -200,6 +222,140 @@ class DynamicsProcessingManager {
             val p = playbackSampleRateHz
             return if (e > 0f && p > 0f) p / e else 1f
         }
+
+    // ---- Rate slots (see allocatePostStage) ----
+    /** Whether the live config has a Post-EQ stage. */
+    @Volatile private var postAllocated = false
+    /** Guards the stage flags and slot bookkeeping: band writes (worker) and rate switches (any thread). */
+    private val stageLock = Any()
+    /** Playback rate whose placement each stage holds: [0] Pre-EQ, [1] Post-EQ; 0 = none. */
+    private val slotRateHz = floatArrayOf(0f, 0f)
+    /** Stage that is enabled and heard (0 Pre-EQ, 1 Post-EQ). */
+    @Volatile private var activeSlot = 0
+    /** The engine currently carries the slot layout (one curve per stage, one stage enabled). */
+    @Volatile private var slotLayoutLive = false
+    /** The inactive slot no longer matches the current curve. */
+    @Volatile private var inactiveSlotStale = true
+    @Volatile private var pendingInactiveSlot: Runnable? = null
+    /** The EQ snapshots of the last write, reused to fit a slot at switch time (the live EQs may be mid-edit). */
+    private class SlotSource(
+        val left: ParametricEqualizer, val right: ParametricEqualizer, val same: Boolean, val overlay: ParametricEqualizer?,
+    )
+    @Volatile private var lastSlotSource: SlotSource? = null
+
+    private fun resetSlots(playbackRate: Float) = synchronized(stageLock) {
+        slotRateHz[0] = playbackRate.coerceAtLeast(0f)
+        slotRateHz[1] = if (playbackRate > 0f) otherSlotRate(playbackRate) else 0f
+        activeSlot = 0
+        slotLayoutLive = false
+        inactiveSlotStale = true
+        pendingInactiveSlot?.let { workerHandler.removeCallbacks(it) }
+        pendingInactiveSlot = null
+    }
+
+    /** Slots need the Post-EQ stage, a known engine rate, an output whose rate we read, and MBC off (Post-EQ follows MBC). */
+    private fun slotModeAllowed(): Boolean =
+        postAllocated && !compatMode && !mbcEnabled && engineSampleRateHz > 0f && compensationAllowed()
+
+    /** Enables or disables one stage on both channels without touching its bands (0-band Eq: one binder call). */
+    private fun setStageEnabled(dp: DynamicsProcessing, slot: Int, enabled: Boolean) {
+        val flag = DynamicsProcessing.Eq(true, enabled, 0)
+        for (ch in 0..1) {
+            if (slot == 0) dp.setPreEqByChannelIndex(ch, flag) else dp.setPostEqByChannelIndex(ch, flag)
+        }
+    }
+
+    /** Writes one staircase to a stage on both channels (n + 1 binder calls per channel). */
+    private fun writeStage(dp: DynamicsProcessing, slot: Int, cutoffs: FloatArray, left: FloatArray, right: FloatArray, enabled: Boolean) {
+        val n = cutoffs.size
+        val l = DynamicsProcessing.Eq(true, enabled, n)
+        val r = DynamicsProcessing.Eq(true, enabled, n)
+        for (i in 0 until n) {
+            l.setBand(i, DynamicsProcessing.EqBand(true, cutoffs[i], left[i]))
+            r.setBand(i, DynamicsProcessing.EqBand(true, cutoffs[i], right[i]))
+        }
+        if (slot == 0) { dp.setPreEqByChannelIndex(0, l); dp.setPreEqByChannelIndex(1, r) }
+        else { dp.setPostEqByChannelIndex(0, l); dp.setPostEqByChannelIndex(1, r) }
+    }
+
+    /** One full-height staircase for audio heard at [scale] × the engine rate; auto-gain offset and bypass applied. */
+    private fun slotStairs(src: SlotSource, freeze: Boolean, engineFs: Float, scale: Float, offsetDb: Float, bypassed: Boolean):
+        Triple<FloatArray, FloatArray, FloatArray> {
+        val cutoffs: FloatArray
+        val lg: FloatArray
+        val rg: FloatArray
+        if (src.same) {
+            val c = ParametricToDpConverter.convertFeatureAware(src.left, src.overlay, freeze, engineFs, scale)
+            cutoffs = c.cutoffs; lg = c.gains; rg = lg.copyOf()
+        } else {
+            val d = ParametricToDpConverter.convertFeatureAwareDual(src.left, src.right, src.overlay, freeze, engineFs, scale)
+            cutoffs = d.cutoffs; lg = d.leftGains; rg = d.rightGains
+        }
+        if (bypassed) { lg.fill(offsetDb); rg.fill(offsetDb) }
+        else if (offsetDb != 0f) { for (i in lg.indices) lg[i] += offsetDb; for (i in rg.indices) rg[i] += offsetDb }
+        return Triple(cutoffs, lg, rg)
+    }
+
+    /** Fits and writes slot [slot] for [rate] from the last write's EQs; call with [stageLock] held. */
+    private fun fillSlotLocked(dp: DynamicsProcessing, slot: Int, rate: Float): Boolean {
+        val src = lastSlotSource ?: return false
+        val engineFs = engineSampleRateHz.takeIf { it > 0f } ?: return false
+        val (c, l, r) = slotStairs(src, false, engineFs, rate / engineFs, lastAutoGainOffset, curveBypassed)
+        writeStage(dp, slot, c, l, r, enabled = slot == activeSlot)
+        slotRateHz[slot] = rate
+        return true
+    }
+
+    /**
+     * Rate switch in the slot layout: the stage already holding [rate] is enabled and the other disabled — four
+     * binder calls. A slot for a rate not prepared yet (or one left stale by an edit) is fitted first, while it is
+     * still disabled, so nothing half-written is ever heard.
+     */
+    private fun switchSlot(dp: DynamicsProcessing, rate: Float): Boolean = synchronized(stageLock) {
+        if (!slotLayoutLive) return false
+        val cur = activeSlot
+        if (slotRateHz[cur] == rate) { playbackSampleRateHz = rate; return true }
+        val target = 1 - cur
+        if (slotRateHz[target] != rate || inactiveSlotStale) {
+            if (!fillSlotLocked(dp, target, rate)) return false
+        }
+        // Old stage off first: a block caught between the calls is flat, never the curve twice.
+        setStageEnabled(dp, cur, false)
+        setStageEnabled(dp, target, true)
+        activeSlot = target
+        // Set with the flip: a band write reading the rate outside this lock would re-place the heard slot.
+        playbackSampleRateHz = rate
+        // The stage just switched off was the live one, so it matches the current curve.
+        inactiveSlotStale = false
+        true
+    }
+
+    /** A rate switch right now would be a stage flip (no band rewrite), safe to call from any thread. */
+    fun slotSwitchReady(): Boolean = slotLayoutLive && slotModeAllowed()
+
+    /** Refits the inactive slot once edits have settled. */
+    private fun scheduleInactiveSlot(dp: DynamicsProcessing) {
+        var self: Runnable? = null
+        val job = Runnable {
+            try {
+                if (!dp.hasControl()) return@Runnable
+                synchronized(stageLock) {
+                    if (!slotLayoutLive || !inactiveSlotStale || dynamicsProcessing !== dp) return@synchronized
+                    val slot = 1 - activeSlot
+                    val rate = slotRateHz[slot].takeIf { it > 0f } ?: otherSlotRate(slotRateHz[activeSlot])
+                    if (fillSlotLocked(dp, slot, rate)) inactiveSlotStale = false
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "inactive slot write failed", e)
+            } finally {
+                if (pendingInactiveSlot === self) pendingInactiveSlot = null
+            }
+        }
+        self = job
+        pendingInactiveSlot?.let { workerHandler.removeCallbacks(it) }
+        pendingInactiveSlot = job
+        workerHandler.postDelayed(job, INACTIVE_SLOT_DELAY_MS)
+    }
 
     /** True when the live engine was built while the mixer kept switching rate: its rate is a guess, rebuild it. */
     @Volatile var engineRateSuspect = false
@@ -296,9 +452,10 @@ class DynamicsProcessingManager {
             Log.w(TAG, "DP creation failed with ${ParametricToDpConverter.numBands} bands")
         }
         // Fallback: an OEM may reject the Post-EQ stage — retry single-stage.
-        if (effectiveInterleave) {
-            Log.w(TAG, "Retrying without Pre+Post interleave")
+        if (allocatePostStage) {
+            Log.w(TAG, "Retrying without the Post-EQ stage (interleave and rate slots off)")
             interleaveEnabled = false
+            postStageRejected = true
             for (tryBands in bandLadder) {
                 ParametricToDpConverter.setNumBands(tryBands)
                 if (startWithBandCount(eq, rightEq, ParametricToDpConverter.numBands)) return
@@ -311,6 +468,7 @@ class DynamicsProcessingManager {
     private fun startWithBandCount(eq: ParametricEqualizer, rightEq: ParametricEqualizer?, bandCount: Int): Boolean {
         val variant = DynamicsProcessing.VARIANT_FAVOR_FREQUENCY_RESOLUTION
         val useInterleave = effectiveInterleave
+        val allocatePost = allocatePostStage
         Log.d(TAG, "DP variant=FREQUENCY bands=$bandCount frame=${effectiveFrameMs}ms interleave=$useInterleave compat=$compatMode")
 
         // MBC stage always allocated (≥ 1 passthrough band when off) — Wavelet's pattern.
@@ -322,8 +480,8 @@ class DynamicsProcessingManager {
             bandCount,          // pre-EQ band count
             true,               // MBC stage allocated
             mbcStageBandCount,
-            useInterleave,      // post-EQ stage: interleave's second staircase
-            if (useInterleave) bandCount else 0,
+            allocatePost,       // post-EQ stage: interleave's second staircase, or the second rate slot
+            if (allocatePost) bandCount else 0,
             true                // limiter stage enabled
         )
         // Frame length = frequency resolution; a 10 ms frame crushed narrow features (issue #26).
@@ -338,6 +496,7 @@ class DynamicsProcessingManager {
             lastRightEq = if (rightEq !== eq) rightEq else null
             // Set BEFORE the band write below — it picks the conversion path from currentInterleave.
             currentInterleave = useInterleave
+            postAllocated = allocatePost
             // The engine fixes its bin map at the mixer's rate now; later rate changes are compensated (applyPlaybackRate).
             // Built while idle (e.g. at boot, mixer parked at 48 kHz), the bands start out placed for the rate music
             // last played at, so the next track is right from its first sample.
@@ -347,6 +506,7 @@ class DynamicsProcessingManager {
                 try { playbackRateHint?.invoke()?.takeIf { it > 0f } } catch (_: Throwable) { null }
             } else null
             playbackSampleRateHz = hint ?: engineSampleRateHz
+            resetSlots(playbackSampleRateHz)
             dynamicsProcessing = engine.apply {
                 // Stage order: limiter → MBC → pre-EQ → enable (never process default bands).
 
@@ -456,19 +616,30 @@ class DynamicsProcessingManager {
      * compensation (no rebuild, so no gap in processing). True when a rewrite happened — the caller then
      * re-applies MBC, whose crossovers depend on the scale too.
      */
-    fun applyPlaybackRate(rate: Float): Boolean {
+    fun applyPlaybackRate(rate: Float): Boolean = synchronized(rateLock) {
         if (!isActive || engineSampleRateHz <= 0f || rate <= 0f) return false
         if (rate == playbackSampleRateHz) return false
+        val dp = dynamicsProcessing ?: return false
         val before = playbackSampleRateHz
+        // Slot layout: flip stages (microseconds of work for the engine). Otherwise refit and rewrite in place.
+        val switched = try {
+            slotModeAllowed() && dp.hasControl() && switchSlot(dp, rate)
+        } catch (e: Exception) {
+            Log.w(TAG, "rate slot switch failed — rewriting in place", e)
+            false
+        }
         playbackSampleRateHz = rate
-        if (!rewriteInPlace()) {
+        if (switched) {
+            updateLimiter()
+        } else if (!rewriteInPlace()) {
             playbackSampleRateHz = before
             return false
         }
         Log.i(TAG, "Output rate ${before.toInt()} → ${rate.toInt()} Hz (engine built at ${engineSampleRateHz.toInt()} Hz): " +
-            "bands re-placed, scale=$freqScale")
-        return true
+            "${if (switched) "rate slot switched" else "bands re-placed"}, scale=$freqScale")
+        true
     }
+    private val rateLock = Any()
 
     /** Power-cycle-equivalent recreate on the current output with the last EQ; caller re-applies MBC / bypass. */
     fun reattachActive(): Boolean {
@@ -598,6 +769,18 @@ class DynamicsProcessingManager {
         engineFs: Float,
         scale: Float,
     ) {
+        val src = SlotSource(leftEq, rightEq, same, ov)
+        lastSlotSource = src
+        if (slotModeAllowed()) {
+            writeSlots(dp, src, freeze, hold, autoGain, bypassed, engineFs)
+            return
+        }
+        // Not (or no longer) in the slot layout: one curve on Pre-EQ (+ the interleave's half on Post-EQ).
+        if (slotLayoutLive) synchronized(stageLock) {
+            slotLayoutLive = false
+            pendingInactiveSlot?.let { workerHandler.removeCallbacks(it) }
+            pendingInactiveSlot = null
+        }
         val cutoffs: FloatArray
         val leftGains: FloatArray
         val rightGains: FloatArray
@@ -678,6 +861,8 @@ class DynamicsProcessingManager {
         val (leftOffsetDb, rightOffsetDb) = computeChannelOffsets()
         val preamp = preampGainDb.saneOr(0f, -20f, 20f)
 
+        // The band dump formats ~260 lines per write: skip it unless debug logging is on (it also slowed rate switches).
+        if (Log.isLoggable(TAG, Log.DEBUG)) {
         Log.d(TAG, "[DUMP] preamp=${"%.2f".format(preamp)} dB, " +
             "autoGain=$autoGain (offset=${"%.2f".format(lastAutoGainOffset)} dB), " +
             "channelOffsets L=${"%.2f".format(leftOffsetDb)} R=${"%.2f".format(rightOffsetDb)} dB, " +
@@ -708,6 +893,7 @@ class DynamicsProcessingManager {
                 }
             }
         }
+        }
 
         val n = cutoffs.size
         // Preamp + offset via the per-channel input-gain stage.
@@ -736,7 +922,75 @@ class DynamicsProcessingManager {
             }
             dp.setPostEqByChannelIndex(0, leftPostObj)
             dp.setPostEqByChannelIndex(1, rightPostObj)
+        } else if (postAllocated) {
+            // Stage kept for the rate slots but unused by this layout: off, so stale stairs are never heard.
+            setStageEnabled(dp, 1, false)
         }
+    }
+
+    /** Slot-layout write: the heard slot now, the other one after edits settle (see [scheduleInactiveSlot]). */
+    private fun writeSlots(
+        dp: DynamicsProcessing, src: SlotSource, freeze: Boolean, hold: Boolean, autoGain: Boolean,
+        bypassed: Boolean, engineFs: Float,
+    ) {
+        val (slot, rate) = synchronized(stageLock) {
+            val p = playbackSampleRateHz.takeIf { it > 0f } ?: engineFs
+            if (!slotLayoutLive) {
+                activeSlot = 0
+                slotRateHz[0] = p
+                slotRateHz[1] = otherSlotRate(p)
+                inactiveSlotStale = true
+            } else if (slotRateHz[activeSlot] != p) {
+                // The rate moved outside a slot switch (e.g. while MBC was on): the heard slot takes it.
+                slotRateHz[activeSlot] = p
+                if (slotRateHz[1 - activeSlot] == p) slotRateHz[1 - activeSlot] = otherSlotRate(p)
+                inactiveSlotStale = true
+            }
+            activeSlot to slotRateHz[activeSlot]
+        }
+        val (cutoffs, lg, rg) = slotStairs(src, freeze, engineFs, rate / engineFs, 0f, false)
+        // Auto-gain: one full-height staircase is heard, so its own peak sets the offset.
+        val prevOffset = lastAutoGainOffset
+        if (autoGain) {
+            if (!hold) {
+                var peak = Float.NEGATIVE_INFINITY
+                for (g in lg) if (g > peak) peak = g
+                for (g in rg) if (g > peak) peak = g
+                lastAutoGainOffset = if (peak > 0f) -peak else 0f
+            }
+        } else {
+            lastAutoGainOffset = 0f
+        }
+        if (lastAutoGainOffset != prevOffset) onAutoGainOffsetChanged?.let { mainHandler.post(it) }
+        val off = lastAutoGainOffset
+        if (bypassed) { lg.fill(off); rg.fill(off) }
+        else if (off != 0f) { for (i in lg.indices) lg[i] += off; for (i in rg.indices) rg[i] += off }
+
+        val (leftOffsetDb, rightOffsetDb) = computeChannelOffsets()
+        val preamp = preampGainDb.saneOr(0f, -20f, 20f)
+        try {
+            dp.setInputGainbyChannel(0, preamp + leftOffsetDb)
+            dp.setInputGainbyChannel(1, preamp + rightOffsetDb)
+        } catch (e: Throwable) {
+            Log.w(TAG, "setInputGainbyChannel failed", e)
+        }
+        synchronized(stageLock) {
+            // Skipped when a switch refitted this stage for another rate while we converted (that fill had this curve).
+            val written = slotRateHz[slot] == rate
+            if (written) {
+                if (!slotLayoutLive) setStageEnabled(dp, 1 - slot, false)
+                writeStage(dp, slot, cutoffs, lg, rg, enabled = slot == activeSlot)
+                slotLayoutLive = true
+            }
+            if (slot == activeSlot) {
+                inactiveSlotStale = true
+            } else {
+                // A switch landed while we converted: the slot now heard may predate this edit — refit it now.
+                fillSlotLocked(dp, activeSlot, slotRateHz[activeSlot])
+                inactiveSlotStale = !written
+            }
+        }
+        if (inactiveSlotStale) scheduleInactiveSlot(dp)
     }
 
     /** Preamp / channel-gain change only: rewrite the input-gain stage without refitting the curve. */
@@ -914,6 +1168,11 @@ class DynamicsProcessingManager {
         pendingLimiter = null
         pendingGain?.let { workerHandler.removeCallbacks(it) }
         pendingGain = null
+        synchronized(stageLock) {
+            pendingInactiveSlot?.let { workerHandler.removeCallbacks(it) }
+            pendingInactiveSlot = null
+            slotLayoutLive = false
+        }
         try {
             dynamicsProcessing?.enabled = false
             dynamicsProcessing?.release()
