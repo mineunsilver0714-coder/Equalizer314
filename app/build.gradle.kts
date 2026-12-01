@@ -13,8 +13,8 @@ android {
         applicationId = "com.bearinmind.equalizer314"
         minSdk = 24
         targetSdk = 36
-        versionCode = 30
-        versionName = "0.0.23.3-beta"
+        versionCode = 31
+        versionName = "0.0.23.4-beta"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }

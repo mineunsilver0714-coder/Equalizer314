@@ -444,8 +444,13 @@ class DynamicsProcessingManager {
         gainHold = false
         // Keep the converter's FFT geometry in sync with the engine (issue #26).
         ParametricToDpConverter.frameDurationMs = effectiveFrameMs
-        // Compat → 32 bands; else 128 (AIDL ceiling) with a 127 fallback.
-        val bandLadder = if (compatMode) intArrayOf(COMPAT_BAND_COUNT) else intArrayOf(128, 127)
+        // Compat → 32 bands; Android ≤ 13 (effect in audioserver, no AIDL clamp) → 256 per stage, so one rate slot has
+        // the interleave's 256 stairs; Android 14+ → 128 (AidlConversionDp clamps). Each with smaller fallbacks.
+        val bandLadder = when {
+            compatMode -> intArrayOf(COMPAT_BAND_COUNT)
+            Build.VERSION.SDK_INT <= Build.VERSION_CODES.TIRAMISU -> intArrayOf(256, 128, 127)
+            else -> intArrayOf(128, 127)
+        }
         for (tryBands in bandLadder) {
             ParametricToDpConverter.setNumBands(tryBands)
             if (startWithBandCount(eq, rightEq, ParametricToDpConverter.numBands)) return
@@ -495,7 +500,8 @@ class DynamicsProcessingManager {
             lastEq = eq
             lastRightEq = if (rightEq !== eq) rightEq else null
             // Set BEFORE the band write below — it picks the conversion path from currentInterleave.
-            currentInterleave = useInterleave
+            // 256 stairs on one stage already match the interleave's resolution; interleaving them would double every write.
+            currentInterleave = useInterleave && bandCount <= 128
             postAllocated = allocatePost
             // The engine fixes its bin map at the mixer's rate now; later rate changes are compensated (applyPlaybackRate).
             // Built while idle (e.g. at boot, mixer parked at 48 kHz), the bands start out placed for the rate music
