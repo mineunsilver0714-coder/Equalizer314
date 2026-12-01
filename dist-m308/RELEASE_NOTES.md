@@ -1,3 +1,5 @@
+> **새 버전이 있습니다:** [m308-ratefix-v0.0.23.6](https://github.com/mineunsilver0714-coder/Equalizer314/releases/tag/m308-ratefix-v0.0.23.6) — 이 버전으로 잰 기기 타이밍을 반영해, 48kHz 곡으로 넘어갈 때의 32ms 대기를 없앴습니다.
+
 Oilsky M308(MediaTek, Android 9)에서 Hi-Fi 모드와 함께 쓰기 위한 빌드입니다. [0.0.23.4](https://github.com/mineunsilver0714-coder/Equalizer314/releases/tag/m308-ratefix-v0.0.23.4)의 소리 처리는 그대로이고, 두 가지를 더했습니다. 레이트 슬롯과 256밴드에 대한 설명과 시뮬레이션은 0.0.23.4 노트에 있습니다.
 
 ## 1. 기기에서 엔진 상태와 전환 시간 보기
